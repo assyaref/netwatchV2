@@ -9,7 +9,8 @@ class FakeRest:
     """Records calls and plays back canned RouterOS REST responses."""
 
     def __init__(self, rules_exist=True, entries=None, add_error=None,
-                 interfaces=None, addresses=None, routes=None, ping_map=None):
+                 interfaces=None, addresses=None, routes=None, ping_map=None,
+                 fail_paths=()):
         self.calls = []
         self.rules_exist = rules_exist
         self.entries = entries or []
@@ -18,10 +19,13 @@ class FakeRest:
         self.addresses = addresses or []
         self.routes = routes or []
         self.ping_map = ping_map or {}
+        self.fail_paths = set(fail_paths)
 
     def __call__(self, method, path, body=None, query=None):
         self.calls.append((method, path, body, query))
-        if path == "ip/firewall/filter/print":
+        if path in self.fail_paths:
+            raise router.RouterError("router HTTP 400: Bad Request detail-contoh")
+        if path == "ip/firewall/filter":
             if self.rules_exist:
                 chain = (query or {}).get("chain", "forward")
                 return [{"chain": chain, "action": "drop",
@@ -29,7 +33,7 @@ class FakeRest:
             return []
         if path == "ip/firewall/filter/add":
             return {}
-        if path == "ip/firewall/address-list/print":
+        if path == "ip/firewall/address-list":
             return self.entries
         if path == "ip/firewall/address-list/add":
             if self.add_error:
@@ -37,11 +41,11 @@ class FakeRest:
             return {}
         if path == "ip/firewall/address-list/remove":
             return {}
-        if path == "interface/print":
+        if path == "interface":
             return self.interfaces
-        if path == "ip/address/print":
+        if path == "ip/address":
             return self.addresses
-        if path == "ip/route/print":
+        if path == "ip/route":
             return self.routes
         if path == "tool/ping":
             return self.ping_map.get(body.get("address"), [])
@@ -183,11 +187,24 @@ class TestIspStatus(unittest.TestCase):
             self.assertFalse(secondary["default_active"])
             self.assertEqual(secondary["gateway"], "192.168.100.1")
             self.assertEqual(secondary["ping"]["avg_ms"], 5.0)
+            for _m, _p, body, _q in fake.find("POST", "tool/ping"):
+                self.assertEqual(set(body.keys()), {"address", "count"})  # minimal body only
             calls_after_first = len(fake.calls)
             router.isp_status()  # cached: no new REST traffic
             self.assertEqual(len(fake.calls), calls_after_first)
             router.isp_status(force=True)  # bypasses cache
             self.assertGreater(len(fake.calls), calls_after_first)
+
+    def test_section_failure_degrades_gracefully(self):
+        fake = self._fake()
+        fake.fail_paths = {"interface"}
+        with mock.patch.object(router, "_rest", fake):
+            data = router.isp_status(force=True)
+        self.assertTrue(data["ok"])
+        self.assertEqual(len(data["errors"]), 1)
+        self.assertIn("interface:", data["errors"][0])
+        # WANs synthesized from default routes still show with active gateway
+        self.assertEqual({i["name"] for i in data["isps"]}, {"ether1-WAN", "ether2-INDIHOME"})
 
     def test_duration_parsing(self):
         self.assertAlmostEqual(router._duration_ms("1s2ms3us"), 1002.003, places=3)

@@ -213,9 +213,12 @@ async function refreshIsp(force = false) {
       el.innerHTML = `<p class="muted">Monitoring ISP belum aktif — ${esc(r.error || "router belum dikonfigurasi")}. Capture TZSP tetap berjalan seperti biasa.</p>`;
       return;
     }
-    el.innerHTML = r.isps.length
+    const cards = r.isps.length
       ? `<div class="isp-grid">${r.isps.map(ispCard).join("")}</div>`
       : '<p class="muted">Tidak ada interface WAN/ISP terdeteksi di router.</p>';
+    const notes = (r.errors && r.errors.length)
+      ? `<p class="muted" style="margin-top:8px">Catatan router: ${esc(r.errors.join(" · "))}</p>` : "";
+    el.innerHTML = cards + notes;
   } catch (e) {
     el.innerHTML = `<p class="muted">Gagal memuat status ISP: ${esc(e.message)}</p>`;
   }

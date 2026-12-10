@@ -69,6 +69,7 @@ def _rest(method, path, body=None, query=None):
         url += "?" + urllib.parse.urlencode(query)
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Accept", "application/json")
     if data:
         req.add_header("Content-Type", "application/json")
     creds = base64.b64encode(f"{cfg.get('user', '')}:{cfg.get('password', '')}".encode()).decode()
@@ -81,11 +82,13 @@ def _rest(method, path, body=None, query=None):
             raw = r.read().decode("utf-8", "ignore")
             return json.loads(raw) if raw.strip() else {}
     except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "ignore").strip() if e.fp else ""
         detail = ""
         try:
-            detail = json.loads(e.read().decode("utf-8", "ignore")).get("message", "")
+            parsed = json.loads(raw)
+            detail = parsed.get("detail") or parsed.get("message") or ""
         except (ValueError, AttributeError):
-            pass
+            detail = " ".join(raw.split())[:160]
         raise RouterError(f"router HTTP {e.code}: {detail or e.reason}") from e
     except (OSError, ValueError) as e:
         raise RouterError(str(e)) from e
@@ -108,7 +111,8 @@ def _fmt_timeout(duration_minutes: int) -> str | None:
 
 def list_blocked() -> list[dict]:
     """Current entries of the blocked address-list."""
-    entries = _rest("GET", "ip/firewall/address-list/print", query={"list": BLOCKED_LIST})
+    # GET on the menu path reads records (like console print); GET .../print is rejected (400).
+    entries = _rest("GET", "ip/firewall/address-list", query={"list": BLOCKED_LIST})
     if not isinstance(entries, list):
         return []
     return [{"id": e.get(".id", ""), "address": e.get("address", ""),
@@ -120,7 +124,7 @@ def ensure_firewall_rules() -> list[str]:
     """Guarantee drop rules referencing BLOCKED_LIST exist (forward + input)."""
     ensured = []
     for chain in ("forward", "input"):
-        rules = _rest("GET", "ip/firewall/filter/print", query={"chain": chain})
+        rules = _rest("GET", "ip/firewall/filter", query={"chain": chain})
         found = isinstance(rules, list) and any(
             r.get("address-list") == BLOCKED_LIST and r.get("action") == "drop"
             for r in rules)
@@ -216,11 +220,15 @@ def _duration_ms(value) -> float | None:
     return total if found else None
 
 
-def _ping_stats(target: str, src: str | None) -> dict:
-    """Ping target from the router (optionally sourced from a WAN address)."""
-    body = {"address": target, "count": "3", "timeout": "2s"}
-    if src:
-        body["src-address"] = src
+def _ping_stats(target: str, src: str | None = None) -> dict:
+    """Ping target from the router.
+
+    Deliberately minimal body (address + count only): extra parameters such
+    as src-address/timeout are rejected with HTTP 400 by some RouterOS
+    versions. For a gateway target the egress interface is already implied
+    by the connected route, so no source address is needed.
+    """
+    body = {"address": target, "count": "3"}
     try:
         result = _rest("POST", "tool/ping", body)
     except RouterError as e:
@@ -249,21 +257,27 @@ def isp_status(force: bool = False) -> dict:
         if not force and _isp_cache["data"] is not None \
                 and now - _isp_cache["ts"] < ISP_CACHE_SECONDS:
             return _isp_cache["data"]
-    try:
-        interfaces = _rest("GET", "interface/print")
-        addresses = _rest("GET", "ip/address/print")
-        routes = _rest("GET", "ip/route/print")
-    except RouterError as e:
-        data = {"ok": False, "error": str(e), "isps": [], "checked_at": now}
+    # Each section is fetched independently: one rejected call (e.g. HTTP 400
+    # on a single endpoint) must not blank the whole panel.
+    errors: list[str] = []
+
+    def fetch(path):
+        try:
+            value = _rest("GET", path)
+        except RouterError as e:
+            errors.append(f"{path}: {e}")
+            return []
+        return value if isinstance(value, list) else []
+
+    interfaces = fetch("interface")
+    addresses = fetch("ip/address")
+    routes = fetch("ip/route")
+    if errors and not interfaces and not addresses and not routes:
+        data = {"ok": False, "error": "; ".join(errors)[:300], "errors": errors,
+                "isps": [], "checked_at": now}
         with _isp_lock:
             _isp_cache.update(ts=now, data=data)
         return data
-    if not isinstance(interfaces, list):
-        interfaces = []
-    if not isinstance(addresses, list):
-        addresses = []
-    if not isinstance(routes, list):
-        routes = []
 
     addr_by_iface: dict[str, list[str]] = {}
     for a in addresses:
@@ -305,6 +319,14 @@ def isp_status(force: bool = False) -> dict:
                 {"gateway": gw, "distance": r.get("distance", ""),
                  "active": str(r.get("active", "")).lower() == "true"})
 
+    # If the interface fetch failed, synthesize stubs for WAN interfaces known
+    # from default routes so gateway/active status is still shown.
+    known_names = {i.get("name", "") for i in interfaces}
+    for name in routes_by_iface:
+        if name not in known_names:
+            interfaces.append({"name": name, "type": "ether", "running": "true",
+                               "disabled": "false", "rx-byte": "0", "tx-byte": "0"})
+
     def is_wan(iface: dict) -> bool:
         name = iface.get("name", "")
         label = f"{name} {iface.get('comment', '')}".lower()
@@ -340,7 +362,7 @@ def isp_status(force: bool = False) -> dict:
             "rx_bytes": rx, "tx_bytes": tx, "ping": ping,
         })
     isps.sort(key=lambda x: (not x["default_active"], x["name"]))
-    data = {"ok": True, "error": "", "isps": isps, "checked_at": now}
+    data = {"ok": True, "error": "", "errors": errors, "isps": isps, "checked_at": now}
     with _isp_lock:
         _isp_cache.update(ts=now, data=data)
     return data
