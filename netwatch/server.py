@@ -99,6 +99,47 @@ def make_handler(store: Store, auth: Auth, engine: Engine, config: Config):
         except (TypeError, ValueError):
             return default
 
+    def _alert_updates(b):
+        """Parse/validate alert settings from a request body.
+
+        Shared by POST /api/alerts/config (persist) and POST /api/alerts/test
+        (unsaved form values). Empty/masked secret fields are dropped so the
+        stored secret is kept. Returns (updates, error_message_or_None).
+        """
+        updates: dict = {}
+        if "enabled" in b:
+            updates["enabled"] = bool(b["enabled"])
+        if "smtp_ssl" in b:
+            updates["smtp_ssl"] = bool(b["smtp_ssl"])
+        for k in ("telegram_chat_id", "smtp_host", "smtp_user", "smtp_from", "smtp_to"):
+            if k in b:
+                updates[k] = str(b[k] or "").strip()
+        for k in ("telegram_token", "smtp_password"):
+            v = str(b.get(k) or "").strip()
+            if v and v != "••••••":
+                updates[k] = v
+        if "smtp_port" in b:
+            try:
+                updates["smtp_port"] = int(b["smtp_port"])
+            except (TypeError, ValueError):
+                return None, "smtp_port must be a number"
+        if "bandwidth_mbps" in b:
+            try:
+                updates["bandwidth_threshold_bps"] = int(float(b["bandwidth_mbps"]) * 1_000_000)
+            except (TypeError, ValueError):
+                return None, "bandwidth_mbps must be a number"
+        if "bandwidth_threshold_bps" in b:
+            try:
+                updates["bandwidth_threshold_bps"] = int(b["bandwidth_threshold_bps"])
+            except (TypeError, ValueError):
+                return None, "bandwidth_threshold_bps must be a number"
+        if "offline_minutes" in b:
+            try:
+                updates["offline_minutes"] = int(b["offline_minutes"])
+            except (TypeError, ValueError):
+                return None, "offline_minutes must be a number"
+        return updates, None
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "NETWATCH"
 
@@ -266,44 +307,24 @@ def make_handler(store: Store, auth: Auth, engine: Engine, config: Config):
                                   {"Set-Cookie": "nw_session=; Max-Age=0; Path=/"})
 
             if url.path == "/api/alerts/config":
-                updates: dict = {}
-                if "enabled" in b:
-                    updates["enabled"] = bool(b["enabled"])
-                if "smtp_ssl" in b:
-                    updates["smtp_ssl"] = bool(b["smtp_ssl"])
-                for k in ("telegram_chat_id", "smtp_host", "smtp_user", "smtp_from", "smtp_to"):
-                    if k in b:
-                        updates[k] = str(b[k] or "").strip()
-                # empty/masked secret fields keep the stored secret unchanged
-                for k in ("telegram_token", "smtp_password"):
-                    v = str(b.get(k) or "").strip()
-                    if v and v != "••••••":
-                        updates[k] = v
-                if "smtp_port" in b:
-                    try:
-                        updates["smtp_port"] = int(b["smtp_port"])
-                    except (TypeError, ValueError):
-                        return self._json(400, {"error": "smtp_port must be a number"})
-                if "bandwidth_mbps" in b:
-                    try:
-                        updates["bandwidth_threshold_bps"] = int(float(b["bandwidth_mbps"]) * 1_000_000)
-                    except (TypeError, ValueError):
-                        return self._json(400, {"error": "bandwidth_mbps must be a number"})
-                if "bandwidth_threshold_bps" in b:
-                    try:
-                        updates["bandwidth_threshold_bps"] = int(b["bandwidth_threshold_bps"])
-                    except (TypeError, ValueError):
-                        return self._json(400, {"error": "bandwidth_threshold_bps must be a number"})
-                if "offline_minutes" in b:
-                    try:
-                        updates["offline_minutes"] = int(b["offline_minutes"])
-                    except (TypeError, ValueError):
-                        return self._json(400, {"error": "offline_minutes must be a number"})
+                updates, err = _alert_updates(b)
+                if err:
+                    return self._json(400, {"error": err})
                 alerts.save_config(updates)
                 return self._json(200, {"ok": True, **alerts.config_view()})
 
             if url.path == "/api/alerts/test":
-                return self._json(200, alerts.send_test())
+                # channel: "email" | "telegram" | "all" (default). Each channel
+                # is tested independently (empty Telegram never blocks an email
+                # test) and form values in the body override the saved config,
+                # so settings can be tested before saving.
+                channel = str(b.get("channel") or "all").lower()
+                if channel not in ("all", "telegram", "email"):
+                    return self._json(400, {"error": "channel must be email, telegram or all"})
+                updates, err = _alert_updates(b)
+                if err:
+                    return self._json(400, {"error": err})
+                return self._json(200, alerts.send_test(channel, updates))
 
             if url.path == "/api/purge":
                 store.reset(clear=True)
@@ -421,7 +442,13 @@ def main(argv: list[str] | None = None) -> None:
         print(f"[!] {e}\n    The dashboard is still available: fix it in SETTINGS.")
 
     try:
-        srv = ThreadingHTTPServer((a.host, a.port), make_handler(store, Auth(config), engine, config))
+        # allow_reuse_address=False: on Windows, SO_REUSEADDR would let a
+        # second instance silently share port 8787 with a stale one and
+        # requests would randomly land on the old process. Fail loudly instead.
+        class _Server(ThreadingHTTPServer):
+            allow_reuse_address = False
+
+        srv = _Server((a.host, a.port), make_handler(store, Auth(config), engine, config))
     except OSError as e:
         engine.stop()
         _fatal(f"Cannot open the dashboard on port {a.port}: NETWATCH is probably already running.\n\n({e})")

@@ -14,8 +14,10 @@ Secrets (bot token, SMTP password) live in alerts.json on this machine only.
 """
 from __future__ import annotations
 
+import html as _html
 import json
 import os
+from datetime import datetime
 import smtplib
 import ssl
 import threading
@@ -56,8 +58,16 @@ CATEGORY_KEYWORDS = {
 }
 
 
+ALLOWLIST_SUFFIXES = (
+    "flightproxy.teams.microsoft.com",  # Microsoft Teams media proxy (legitimate)
+    "talon-sec.com",                    # CrowdStrike Talon security proxy
+)
+
+
 def classify_domain(domain: str) -> str | None:
     d = domain.strip(".").lower()
+    if any(d == suf or d.endswith("." + suf) for suf in ALLOWLIST_SUFFIXES):
+        return None
     for category, words in CATEGORY_KEYWORDS.items():
         if any(w in d for w in words):
             return category
@@ -150,51 +160,167 @@ def _send_telegram(cfg: dict, text: str) -> tuple[bool, str]:
         return False, str(e)[:200]
 
 
-def _send_email(cfg: dict, subject: str, body: str) -> tuple[bool, str]:
+def _alert_plain(title: str, summary: str, fields: list) -> str:
+    lines = [title, "", summary, ""]
+    if fields:
+        lines.append("-" * 52)
+        for label, value in fields:
+            lines.append(f"{label:<18}: {value}")
+        lines.append("-" * 52)
+        lines.append("")
+    lines += ["NETWATCH · ASSYAREF.DEV — sistem monitoring jaringan kantor",
+              "Email otomatis, mohon tidak dibalas.",
+              "Dashboard lokal: http://127.0.0.1:8787"]
+    return "\n".join(lines)
+
+
+def _alert_html(title: str, summary: str, fields: list) -> str:
+    esc = _html.escape
+    rows = "".join(
+        f'<tr><td style="color:#829DB8;width:150px;padding:7px 10px;border-bottom:1px solid #183858;vertical-align:top">{esc(str(k))}</td>'
+        f'<td style="color:#EAF4FF;padding:7px 10px;border-bottom:1px solid #183858">{esc(str(v))}</td></tr>'
+        for k, v in fields)
+    table = (f'<table style="border-collapse:collapse;width:100%;font-size:13px">{rows}</table>'
+             if rows else "")
+    summary_html = esc(summary).replace("\n", "<br>")
+    return f"""<!DOCTYPE html>
+<html><body style="margin:0;padding:24px;background:#050B15;font-family:Consolas,'Courier New',monospace">
+<div style="max-width:560px;margin:0 auto;background:#091525;border:1px solid #183858;border-radius:10px;overflow:hidden">
+  <div style="background:#0D1E32;padding:16px 20px;border-bottom:2px solid #087CC1">
+    <div style="color:#00B8FF;font-size:11px;letter-spacing:.2em">NETWATCH // ALERT</div>
+    <div style="color:#ffffff;font-size:18px;font-weight:bold;margin-top:4px">{esc(title)}</div>
+  </div>
+  <div style="padding:18px 20px">
+    <p style="color:#EAF4FF;font-size:13px;line-height:1.6;margin:0 0 14px">{summary_html}</p>
+    {table}
+  </div>
+  <div style="padding:12px 20px;border-top:1px solid #183858;color:#829DB8;font-size:11px;line-height:1.6">
+    NETWATCH · <span style="color:#00B8FF;font-weight:bold">ASSYAREF.DEV</span><br>
+    Email otomatis dari sistem monitoring jaringan kantor — mohon tidak dibalas.<br>
+    Dashboard lokal: http://127.0.0.1:8787
+  </div>
+</div>
+</body></html>"""
+
+
+FROM_ALIAS = "NETWATCH-DURI"
+
+
+def _from_header(cfg: dict) -> str:
+    """From header with a friendly alias, e.g. 'NETWATCH-DURI <netwatch@zimbra...>'.
+
+    A bare configured address (the common case: the From field holds just an
+    email address) gets the alias prepended so mail clients show
+    NETWATCH-DURI instead of the raw address. An already-formatted value
+    ('Some Name <a@b>') is respected as-is.
+    """
+    raw = (cfg.get("smtp_from") or cfg.get("smtp_user") or "netwatch@localhost").strip()
+    if "<" in raw and ">" in raw:
+        return raw
+    addr = raw if "@" in raw and " " not in raw else (cfg.get("smtp_user") or "netwatch@localhost")
+    return f"{FROM_ALIAS} <{addr}>"
+
+
+def _send_email(cfg: dict, subject: str, body: str, alert: dict | None = None) -> tuple[bool, str]:
     host, to = cfg["smtp_host"], cfg["smtp_to"]
     if not host or not to:
         return False, "Email belum dikonfigurasi (smtp_host/smtp_to kosong)"
+    summary = (alert or {}).get("summary") or body
+    fields = (alert or {}).get("fields") or []
     msg = EmailMessage()
     msg["Subject"] = subject
-    msg["From"] = cfg["smtp_from"] or cfg["smtp_user"] or "netwatch@localhost"
+    msg["From"] = _from_header(cfg)
     msg["To"] = to
-    msg.set_content(body)
-    try:
-        if cfg["smtp_ssl"] or cfg["smtp_port"] == 465:
-            smtp = smtplib.SMTP_SSL(host, cfg["smtp_port"], timeout=15,
-                                    context=ssl.create_default_context())
+    msg.set_content(_alert_plain(subject, summary, fields))
+    msg.add_alternative(_alert_html(subject, summary, fields), subtype="html")
+    ctx = ssl.create_default_context()
+    port = cfg["smtp_port"]
+
+    def attempt(mode: str) -> None:
+        if mode == "ssl":
+            smtp = smtplib.SMTP_SSL(host, port, timeout=15, context=ctx)
         else:
-            smtp = smtplib.SMTP(host, cfg["smtp_port"], timeout=15)
-            try:
-                smtp.starttls(context=ssl.create_default_context())
-            except smtplib.SMTPException:
-                pass  # server without STARTTLS: continue plain (LAN relay)
+            smtp = smtplib.SMTP(host, port, timeout=15)
         with smtp:
+            if mode == "starttls":
+                smtp.starttls(context=ctx)
             if cfg["smtp_user"]:
                 smtp.login(cfg["smtp_user"], cfg["smtp_password"])
             smtp.send_message(msg)
-        return True, ""
-    except (OSError, smtplib.SMTPException) as e:
-        return False, str(e)[:200]
+
+    # Try the TLS mode that matches the port first, then fall back to the
+    # others on fresh connections. A port/SSL mismatch (e.g. implicit TLS
+    # spoken to a plaintext STARTTLS port, or vice versa) surfaces as
+    # ssl.SSLError "WRONG_VERSION_NUMBER" — a failed handshake poisons the
+    # socket, so each attempt must reconnect rather than reuse it.
+    if port == 465:
+        modes = ["ssl", "starttls", "plain"]
+    elif cfg["smtp_ssl"]:
+        modes = ["starttls", "ssl", "plain"]  # SSL checkbox on a submission port = STARTTLS
+    else:
+        modes = ["starttls", "plain"]  # plain last: relay without TLS (LAN)
+    last_err = ""
+    for mode in modes:
+        try:
+            attempt(mode)
+            return True, ""
+        except smtplib.SMTPAuthenticationError as e:
+            return False, f"SMTP auth failed: {e}"[:200]
+        except (OSError, smtplib.SMTPException) as e:  # ssl.SSLError is an OSError
+            last_err = f"{mode}: {e}"
+    hint = ""
+    if "WRONG_VERSION_NUMBER" in last_err or "wrong version" in last_err.lower():
+        hint = " — mismatch port/SSL: port 587 pakai STARTTLS (jangan centang SSL), port 465 untuk SSL implisit"
+    return False, (last_err + hint)[:220]
 
 
-def notify(cfg: dict, title: str, body: str) -> dict:
+def notify(cfg: dict, title: str, body: str, alert: dict | None = None) -> dict:
     """Send over every configured channel; returns {channel: [ok, error]}."""
-    text = f"{title}\n{body}".strip()
+    if alert and alert.get("fields"):
+        summary = alert.get("summary") or body
+        field_lines = "\n".join(f"{k}: {v}" for k, v in alert["fields"])
+        text = f"{title}\n{summary}\n{field_lines}".strip()
+    else:
+        text = f"{title}\n{body}".strip()
     results = {}
     ok, err = _send_telegram(cfg, text)
     results["telegram"] = [ok, err]
-    ok, err = _send_email(cfg, title, body)
+    ok, err = _send_email(cfg, title, body, alert)
     results["email"] = [ok, err]
     return results
 
 
-def send_test() -> dict:
+def merged_config(overrides: dict | None = None) -> dict:
+    """Saved config with optional (unsaved) form overrides applied on top."""
     cfg = load_config()
-    results = notify(cfg, "NETWATCH test alert",
-                     "This is a test notification from NETWATCH. "
-                     "If you can read this, the alert channel works.")
-    return {"ok": any(v[0] for v in results.values()), "results": results}
+    if overrides:
+        cfg.update({k: v for k, v in overrides.items() if k in DEFAULTS})
+        cfg = _coerce(cfg)
+    return cfg
+
+
+def send_test(channel: str = "all", overrides: dict | None = None) -> dict:
+    """Send a test message on one channel ('email'/'telegram') or all.
+
+    Channels are independent: testing email never touches Telegram (and
+    vice versa), so an empty Telegram config cannot block an email test.
+    `overrides` lets the Settings form test values before they are saved.
+    """
+    channel = str(channel or "all").lower()
+    if channel not in ("all", "telegram", "email"):
+        channel = "all"
+    cfg = merged_config(overrides)
+    title = "[NETWATCH] Test alert"
+    summary = "Ini pesan tes dari NETWATCH. Bila Anda menerima ini, channel alert berfungsi."
+    alert = {"kind": "test", "summary": summary,
+             "fields": [("Channel", channel), ("Waktu", datetime.now().strftime("%d %b %Y %H:%M:%S"))]}
+    results: dict = {}
+    if channel in ("all", "telegram"):
+        text = _alert_plain(title, summary, alert["fields"])
+        results["telegram"] = list(_send_telegram(cfg, text))
+    if channel in ("all", "email"):
+        results["email"] = list(_send_email(cfg, title, summary, alert))
+    return {"ok": any(v[0] for v in results.values()), "channel": channel, "results": results}
 
 
 # ---- monitor ---------------------------------------------------------------
@@ -221,14 +347,19 @@ class AlertsMonitor:
         self._domain_alerted: set[tuple] = set()
 
     # -- helpers ---------------------------------------------------------
-    def _trigger(self, cfg, kind, ip, title, body, detail):
+    def _trigger(self, cfg, kind, ip, title, body, detail, fields=None, summary=None):
         if not cfg["enabled"]:
             return
         recent = self.db.recent_alert_ts(kind, ip, detail)
         if recent is not None and time.time() - recent < DEDUP_SECONDS:
             return
+        alert = {"kind": kind, "ip": ip, "fields": fields or [],
+                 "summary": summary or body, "detail": detail}
         try:
-            results = self._sender(cfg, title, body)
+            try:
+                results = self._sender(cfg, title, body, alert)
+            except TypeError:
+                results = self._sender(cfg, title, body)  # legacy sender signature
         except Exception as e:  # sender must never kill monitoring
             results = {"error": [False, str(e)[:200]]}
         sent = ",".join(k for k, v in results.items() if v and v[0])
@@ -256,7 +387,12 @@ class AlertsMonitor:
                     "[NETWATCH] Device baru tidak dikenal",
                     f"IP {ip} terdeteksi pertama kali tanpa nama/hostname.\n"
                     f"MAC: {d.get('mac') or '-'}",
-                    f"new unknown device mac={d.get('mac') or '-'}")
+                    f"new unknown device mac={d.get('mac') or '-'}",
+                    fields=[("IP Address", ip), ("MAC Address", d.get("mac") or "-"),
+                            ("Nama / Hostname", "belum ada"),
+                            ("Status", "Perangkat baru terdeteksi")],
+                    summary="Perangkat baru terdeteksi tanpa nama/hostname. "
+                            "Beri nama di dashboard NETWATCH bila perangkat ini dikenal.")
 
         # bandwidth threshold (2 consecutive polls) + offline tracking
         threshold = cfg["bandwidth_threshold_bps"]
@@ -272,23 +408,36 @@ class AlertsMonitor:
                 silent = now - d["last_seen"]
                 if silent > cfg["offline_minutes"] * 60:
                     self._offline_alerted.add(ip)
+                    dev_name = d.get("label") or d.get("hostname") or "unknown"
+                    last_active = datetime.fromtimestamp(d["last_seen"]).strftime("%d %b %Y %H:%M:%S")
                     self._trigger(
                         cfg, "offline", ip,
                         "[NETWATCH] Device offline",
-                        f"IP {ip} ({d.get('label') or d.get('hostname') or 'unknown'}) "
-                        f"tidak aktif selama {int(silent // 60)} menit.",
-                        f"offline for {int(silent // 60)}m")
+                        f"IP {ip} ({dev_name}) tidak aktif selama {int(silent // 60)} menit.",
+                        f"offline for {int(silent // 60)}m",
+                        fields=[("IP Address", ip), ("Perangkat", dev_name),
+                                ("Terakhir aktif", last_active),
+                                ("Tidak aktif selama", f"{int(silent // 60)} menit")],
+                        summary=f"Perangkat {dev_name} ({ip}) sudah tidak aktif selama "
+                                f"{int(silent // 60)} menit.")
             rate = (d.get("rate_up") or 0) + (d.get("rate_down") or 0)
             if threshold > 0 and rate > threshold:
                 self._bw_streak[ip] = self._bw_streak.get(ip, 0) + 1
                 if self._bw_streak[ip] >= 2 and ip not in self._bw_alerted:
                     self._bw_alerted.add(ip)
+                    dev_name = d.get("label") or d.get("hostname") or "unknown"
                     self._trigger(
                         cfg, "bandwidth", ip,
                         "[NETWATCH] Bandwidth melewati threshold",
-                        f"IP {ip} ({d.get('label') or d.get('hostname') or 'unknown'}) "
-                        f"rate {_fmt_rate(rate)} melebihi threshold {_fmt_rate(threshold)}.",
-                        f"rate {_fmt_rate(rate)} > {_fmt_rate(threshold)}")
+                        f"IP {ip} ({dev_name}) rate {_fmt_rate(rate)} "
+                        f"melebihi threshold {_fmt_rate(threshold)}.",
+                        f"rate {_fmt_rate(rate)} > {_fmt_rate(threshold)}",
+                        fields=[("IP Address", ip), ("Perangkat", dev_name),
+                                ("Rate saat ini", _fmt_rate(rate)),
+                                ("↑ Upload", _fmt_rate(d.get("rate_up") or 0)),
+                                ("↓ Download", _fmt_rate(d.get("rate_down") or 0)),
+                                ("Threshold", _fmt_rate(threshold))],
+                        summary=f"Bandwidth perangkat {dev_name} ({ip}) melewati threshold yang diatur.")
             else:
                 self._bw_streak[ip] = 0
                 self._bw_alerted.discard(ip)
@@ -310,12 +459,16 @@ class AlertsMonitor:
                 continue
             self._domain_alerted.add(key)
             d = names.get(ip) or {}
+            dev_name = d.get("label") or d.get("hostname") or "unknown"
+            cat_label = {"gambling": "Judi Online", "proxy-vpn": "Proxy / VPN"}.get(cat, cat)
             self._trigger(
                 cfg, "forbidden", ip,
                 "[NETWATCH] Domain kategori terlarang",
-                f"IP {ip} ({d.get('label') or d.get('hostname') or 'unknown'}) "
-                f"mengakses {domain} (kategori: {cat}).",
-                f"{cat}:{domain}")
+                f"IP {ip} ({dev_name}) mengakses {domain} (kategori: {cat}).",
+                f"{cat}:{domain}",
+                fields=[("IP Address", ip), ("Perangkat", dev_name),
+                        ("Domain", domain), ("Kategori", cat_label)],
+                summary=f"Perangkat {dev_name} ({ip}) mengakses domain kategori {cat_label}.")
         self._last_poll_start = now
 
     # -- lifecycle -----------------------------------------------------------

@@ -19,7 +19,7 @@ import time
 import webbrowser
 from pathlib import Path
 
-TITLE = "NETWATCH // Network Surveillance Terminal"
+TITLE = "NETWATCH // Network Surveillance Terminal · ASSYAREF.DEV"
 SIZE = (1440, 920)
 
 

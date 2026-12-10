@@ -41,6 +41,10 @@ class TestClassifyAndConfig(unittest.TestCase):
         self.assertEqual(alertmod.classify_domain("m.casinobonus.example"), "gambling")
         self.assertIsNone(alertmod.classify_domain("www.youtube.com"))
         self.assertIsNone(alertmod.classify_domain("mail.google.com"))
+        # legitimate services whose names contain "proxy" must not alert
+        self.assertIsNone(alertmod.classify_domain("api.flightproxy.teams.microsoft.com"))
+        self.assertIsNone(alertmod.classify_domain("api-apac.flightproxy.teams.microsoft.com"))
+        self.assertIsNone(alertmod.classify_domain("ld-proxy-cf.gs.talon-sec.com"))
 
     def test_config_roundtrip_and_masking(self):
         alertmod.save_config({"enabled": True, "telegram_token": "SECRETTOKEN",
@@ -117,6 +121,96 @@ class TestSenders(unittest.TestCase):
         self.assertEqual(sent["login"], ("u@example", "pw"))
 
 
+class TestEmailTlsFallback(unittest.TestCase):
+    """Port/SSL mismatch must not be fatal: try the right TLS mode, then fall back."""
+
+    def _cfg(self, **kw):
+        return dict(alertmod.DEFAULTS, smtp_host="smtp.example", smtp_to="it@example", **kw)
+
+    @staticmethod
+    def _plain_class(log, starttls_error=None, login_error=None):
+        class FakeSMTP:
+            def __init__(self, host, port, timeout=None, context=None):
+                log.append("connect")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def starttls(self, context=None):
+                log.append("starttls")
+                if starttls_error:
+                    raise starttls_error
+
+            def login(self, user, password):
+                log.append("login")
+                if login_error:
+                    raise login_error
+
+            def send_message(self, msg):
+                log.append("send")
+        return FakeSMTP
+
+    def test_ssl_checkbox_on_587_uses_starttls_not_implicit(self):
+        import ssl as sslmod
+        log = []
+        plain = self._plain_class(log)
+
+        def forbidden_ssl(*a, **kw):
+            raise AssertionError("implicit TLS must not be tried first on port 587")
+
+        with mock.patch.object(alertmod.smtplib, "SMTP", plain), \
+                mock.patch.object(alertmod.smtplib, "SMTP_SSL", forbidden_ssl):
+            ok, err = alertmod._send_email(self._cfg(smtp_port=587, smtp_ssl=True), "S", "B")
+        self.assertTrue(ok, err)
+        self.assertEqual(log, ["connect", "starttls", "send"])
+
+    def test_port465_wrong_version_falls_back_to_starttls(self):
+        import ssl as sslmod
+        log = []
+        plain = self._plain_class(log)
+
+        def bad_ssl(host, port, timeout=None, context=None):
+            log.append("ssl-attempt")
+            raise sslmod.SSLError("[SSL: WRONG_VERSION_NUMBER] wrong version number")
+
+        with mock.patch.object(alertmod.smtplib, "SMTP", plain), \
+                mock.patch.object(alertmod.smtplib, "SMTP_SSL", bad_ssl):
+            ok, err = alertmod._send_email(self._cfg(smtp_port=465), "S", "B")
+        self.assertTrue(ok, err)
+        self.assertEqual(log[0], "ssl-attempt")
+        self.assertIn("send", log)
+
+    def test_starttls_ssl_error_falls_back_to_plain(self):
+        import ssl as sslmod
+        log = []
+        plain = self._plain_class(
+            log, starttls_error=sslmod.SSLError("[SSL: WRONG_VERSION_NUMBER] wrong version number"))
+        cfg = self._cfg(smtp_port=587, smtp_user="u", smtp_password="p")
+        with mock.patch.object(alertmod.smtplib, "SMTP", plain):
+            ok, err = alertmod._send_email(cfg, "S", "B")
+        self.assertTrue(ok, err)
+        self.assertEqual(log.count("connect"), 2)  # fresh connection for plain attempt
+        self.assertIn("send", log)
+
+    def test_all_modes_fail_gives_port_hint(self):
+        import ssl as sslmod
+        wrong = sslmod.SSLError("[SSL: WRONG_VERSION_NUMBER] wrong version number")
+        plain = self._plain_class([], starttls_error=wrong, login_error=wrong)
+
+        def bad_ssl(host, port, timeout=None, context=None):
+            raise wrong
+
+        cfg = self._cfg(smtp_port=465, smtp_user="u", smtp_password="p")
+        with mock.patch.object(alertmod.smtplib, "SMTP", plain), \
+                mock.patch.object(alertmod.smtplib, "SMTP_SSL", bad_ssl):
+            ok, err = alertmod._send_email(cfg, "S", "B")
+        self.assertFalse(ok)
+        self.assertIn("587", err)  # actionable hint about port/SSL mismatch
+
+
 class TestMonitorRules(unittest.TestCase):
     def setUp(self):
         self._tmpdir = tempfile.TemporaryDirectory()
@@ -177,6 +271,123 @@ class TestMonitorRules(unittest.TestCase):
         self.monitor.poll_once()
         self.assertEqual(self.db.list_alerts(), [])
         self.assertEqual(self.sender.calls, [])
+
+
+class TestSendTestChannel(unittest.TestCase):
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig = alertmod.CONFIG_FILE
+        alertmod.CONFIG_FILE = Path(self._tmpdir.name) / "alerts.json"  # empty saved config
+
+    def tearDown(self):
+        alertmod.CONFIG_FILE = self._orig
+        self._tmpdir.cleanup()
+
+    def test_email_test_works_with_empty_telegram(self):
+        sent = {}
+
+        def fake_email(cfg, title, body, alert=None):
+            sent["cfg"] = cfg
+            return True, ""
+
+        def forbidden_telegram(cfg, text):
+            raise AssertionError("telegram must not be touched by an email test")
+
+        with mock.patch.object(alertmod, "_send_email", fake_email), \
+                mock.patch.object(alertmod, "_send_telegram", forbidden_telegram):
+            r = alertmod.send_test("email", {"smtp_host": "smtp.example",
+                                             "smtp_to": "it@example"})
+        self.assertTrue(r["ok"])
+        self.assertEqual(list(r["results"].keys()), ["email"])
+        self.assertEqual(sent["cfg"]["smtp_host"], "smtp.example")
+        self.assertEqual(sent["cfg"]["smtp_to"], "it@example")
+
+    def test_telegram_test_uses_overrides_without_saving(self):
+        def fake_telegram(cfg, text):
+            return cfg["telegram_token"] == "TOK" and cfg["telegram_chat_id"] == "42", ""
+
+        with mock.patch.object(alertmod, "_send_telegram", fake_telegram), \
+                mock.patch.object(alertmod, "_send_email",
+                                  side_effect=AssertionError("email must not be touched")):
+            r = alertmod.send_test("telegram", {"telegram_token": "TOK", "telegram_chat_id": "42"})
+        self.assertTrue(r["ok"])
+        self.assertEqual(list(r["results"].keys()), ["telegram"])
+        # overrides are not persisted by a test
+        self.assertEqual(alertmod.load_config()["telegram_token"], "")
+
+    def test_all_channels_sends_both(self):
+        with mock.patch.object(alertmod, "_send_email", lambda cfg, t, b, alert=None: (True, "")), \
+                mock.patch.object(alertmod, "_send_telegram", lambda cfg, t: (False, "belum dikonfigurasi")):
+            r = alertmod.send_test("all")
+        self.assertEqual(set(r["results"]), {"email", "telegram"})
+        self.assertTrue(r["ok"])  # email success counts even though telegram is empty
+
+
+class TestEmailFormatting(unittest.TestCase):
+    FIELDS = [("IP Address", "192.168.65.45"), ("MAC Address", "ee:7a:ac:b4:d5:8f"),
+              ("Domain", "example.com")]
+
+    def test_plain_layout(self):
+        text = alertmod._alert_plain("[NETWATCH] Device baru tidak dikenal",
+                                     "Perangkat baru terdeteksi.", self.FIELDS)
+        self.assertIn("IP Address        : 192.168.65.45", text)
+        self.assertIn("MAC Address       : ee:7a:ac:b4:d5:8f", text)
+        self.assertIn("ASSYAREF.DEV", text)
+        self.assertIn("http://127.0.0.1:8787", text)
+
+    def test_html_layout_and_escaping(self):
+        html = alertmod._alert_html("[NETWATCH] Test", "Ringkasan <b>berani</b>",
+                                    [("Domain", "<script>alert(1)</script>")])
+        self.assertIn("NETWATCH // ALERT", html)
+        self.assertIn("ASSYAREF.DEV", html)
+        self.assertNotIn("<script>alert(1)</script>", html)
+        self.assertIn("&lt;script&gt;", html)
+        self.assertIn("<table", html)
+
+    def test_from_alias_wraps_bare_address(self):
+        cfg = dict(alertmod.DEFAULTS, smtp_from="NETWATCH@zimbra.cloudmatika.com")
+        self.assertEqual(alertmod._from_header(cfg),
+                         "NETWATCH-DURI <NETWATCH@zimbra.cloudmatika.com>")
+        cfg2 = dict(alertmod.DEFAULTS, smtp_from="Custom Name <x@example.com>")
+        self.assertEqual(alertmod._from_header(cfg2), "Custom Name <x@example.com>")
+        cfg3 = dict(alertmod.DEFAULTS, smtp_user="netwatch@zimbra.cloudmatika.com")
+        self.assertEqual(alertmod._from_header(cfg3),
+                         "NETWATCH-DURI <netwatch@zimbra.cloudmatika.com>")
+
+    def test_send_email_is_multipart_with_alias(self):
+        captured = {}
+
+        class FakeSMTP:
+            def __init__(self, host, port, timeout=None, context=None):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def starttls(self, context=None):
+                pass
+
+            def send_message(self, msg):
+                captured["msg"] = msg
+
+        cfg = dict(alertmod.DEFAULTS, smtp_host="smtp.example", smtp_port=25,
+                   smtp_from="NETWATCH@zimbra.cloudmatika.com", smtp_to="it@example")
+        alert = {"summary": "Perangkat baru terdeteksi.", "fields": self.FIELDS}
+        with mock.patch("netwatch.alerts.smtplib.SMTP", FakeSMTP):
+            ok, err = alertmod._send_email(cfg, "[NETWATCH] Device baru", "body", alert)
+        self.assertTrue(ok, err)
+        msg = captured["msg"]
+        self.assertEqual(msg["From"], "NETWATCH-DURI <NETWATCH@zimbra.cloudmatika.com>")
+        self.assertTrue(msg.is_multipart())
+        parts = {p.get_content_type(): p.get_payload(decode=True).decode() for p in msg.walk()
+                 if p.get_content_maintype() != "multipart"}
+        self.assertIn("192.168.65.45", parts["text/plain"])
+        self.assertIn("ASSYAREF.DEV", parts["text/plain"])
+        self.assertIn("example.com", parts["text/html"])
+        self.assertIn("ASSYAREF.DEV", parts["text/html"])
 
 
 if __name__ == "__main__":

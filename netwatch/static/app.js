@@ -31,6 +31,77 @@ function typePrompt(el, text, cls = "") {
   }, 18);
 }
 
+/* ---------------- toasts ---------------- */
+const TOAST_META = {
+  success: { icon: "✓", title: "Berhasil" },
+  error: { icon: "✕", title: "Gagal" },
+  warning: { icon: "⚠", title: "Peringatan" },
+  info: { icon: "ℹ", title: "Info" },
+};
+function toast(message, type = "info", opts = {}) {
+  const box = $("#toasts");
+  if (!box) return () => {};
+  const meta = TOAST_META[type] || TOAST_META.info;
+  while (box.children.length >= 5) box.firstElementChild.remove();
+  const el = document.createElement("div");
+  el.className = `toast toast-${type}`;
+  el.setAttribute("role", type === "error" ? "alert" : "status");
+  el.innerHTML = `<span class="toast-icon">${meta.icon}</span>
+    <div class="toast-body"><div class="toast-title">${esc(opts.title || meta.title)}</div>
+    <div class="toast-msg">${esc(message)}</div>
+    ${opts.actionLabel ? `<button class="toast-action">${esc(opts.actionLabel)}</button>` : ""}</div>
+    <button class="toast-close" aria-label="Tutup notifikasi">✕</button>
+    <span class="toast-bar"></span>`;
+  box.appendChild(el);
+  const bar = el.querySelector(".toast-bar");
+  const duration = opts.timeout != null ? opts.timeout : (type === "error" ? 6500 : 4200);
+  if (duration > 0) bar.style.animationDuration = duration + "ms";
+  let remaining = duration, started = Date.now(), timer = null, gone = false;
+  const dismiss = () => {
+    if (gone) return; gone = true;
+    clearTimeout(timer);
+    el.classList.add("toast-out");
+    setTimeout(() => el.remove(), 230);
+  };
+  const arm = () => { started = Date.now(); bar.style.animationPlayState = "running"; timer = setTimeout(dismiss, remaining); };
+  el.querySelector(".toast-close").addEventListener("click", dismiss);
+  const actBtn = el.querySelector(".toast-action");
+  if (actBtn) actBtn.addEventListener("click", () => { dismiss(); if (opts.onAction) opts.onAction(); });
+  if (duration > 0) {
+    el.addEventListener("mouseenter", () => { clearTimeout(timer); remaining = Math.max(0, remaining - (Date.now() - started)); bar.style.animationPlayState = "paused"; });
+    el.addEventListener("mouseleave", () => { if (!gone) remaining > 0 ? arm() : dismiss(); });
+    arm();
+  }
+  return dismiss;
+}
+const toastSuccess = (msg, title) => toast(msg, "success", { title });
+const toastError = (msg, title) => toast(msg, "error", { title });
+const toastWarning = (msg, title) => toast(msg, "warning", { title });
+
+/* Toasts for new monitor alerts while the dashboard stays open.
+   Baseline is set on the first poll so history is not replayed. */
+let lastAlertId = null, alertPollBusy = false;
+async function pollAlertToasts() {
+  if (alertPollBusy) return;
+  alertPollBusy = true;
+  try {
+    const rows = await api("/api/alerts?limit=5").catch(() => null);
+    if (!rows || !rows.length) return;
+    const newest = rows[0].id;
+    if (lastAlertId === null) { lastAlertId = newest; return; }
+    const fresh = rows.filter((a) => a.id > lastAlertId).sort((a, b) => a.id - b.id);
+    lastAlertId = newest;
+    for (const a of fresh) {
+      const type = a.kind === "bandwidth" ? "error" : (a.kind === "new_device" || a.kind === "forbidden") ? "warning" : "info";
+      toast(`${a.detail}${a.ip ? " — " + a.ip : ""}`, type, {
+        title: `Alert · ${a.kind}`,
+        actionLabel: a.ip ? "Lihat device" : "",
+        onAction: a.ip ? () => lockTarget(a.ip) : null,
+      });
+    }
+  } finally { alertPollBusy = false; }
+}
+
 /* ---------------- login ---------------- */
 const loginForm = $("#login-form"), u = $("#u"), p = $("#p"), p2 = $("#p2"), loginBtn = $("#login-btn");
 let setupMode = false;
@@ -94,6 +165,8 @@ function startPolling() {
   state.timers.push(setInterval(() => ($("#clock").textContent = new Date().toLocaleTimeString("en-GB")), 1000));
   refreshTopTalkers();
   state.timers.push(setInterval(refreshTopTalkers, 60000));
+  pollAlertToasts();
+  state.timers.push(setInterval(pollAlertToasts, 30000));
 }
 function stopPolling() { state.timers.forEach(clearInterval); state.timers = []; }
 
@@ -109,7 +182,7 @@ async function refreshStatus() {
   $("#pw-alert").classList.toggle("hidden", !s.default_password);
   if (s.error) $("#engine-alert-text").textContent = s.error;
   const up = Math.floor(s.uptime), h = Math.floor(up / 3600), m = Math.floor((up % 3600) / 60);
-  $("#sysline").textContent = `v${s.version} · SUBNET ${s.subnets.join(", ")} · IFACE ${s.iface} · ${s.devices} ASSETS · ${s.packets.toLocaleString()} PKTS · UPTIME ${h}h${String(m).padStart(2, "0")}m` + (s.hint ? " · ⚠ CHECK SETTINGS (visibility hint)" : "");
+  $("#sysline").textContent = `v${s.version} · SUBNET ${s.subnets.join(", ")} · IFACE ${s.iface} · ${s.devices} ASSETS · ${s.packets.toLocaleString()} PKTS · UPTIME ${h}h${String(m).padStart(2, "0")}m · ASSYAREF.DEV` + (s.hint ? " · ⚠ CHECK SETTINGS (visibility hint)" : "");
 }
 
 /* ---------------- device list ---------------- */
@@ -439,10 +512,12 @@ $("#capture-form").addEventListener("submit", async (e) => {
   try {
     const r = await api("/api/config", { method: "POST", body: JSON.stringify({ mode: settings.mode, iface: settings.iface || "", subnets: settings.subnets }) });
     typePrompt($("#capture-prompt"), `ONLINE · ${r.active.mode.toUpperCase()} · ${r.active.subnets.join(", ")}`, "ok");
+    toastSuccess(`Capture aktif: ${r.active.mode.toUpperCase()} · ${r.active.subnets.join(", ")}`, "Capture");
     state.lastEvent = 0; state.detail = null; $("#feed").innerHTML = "";
     refreshStatus(); refreshDevices(); refreshDetail(true);
   } catch (err) {
     typePrompt($("#capture-prompt"), err.message, "err");
+    toastError(err.message, "Capture gagal");
     refreshStatus();
   } finally { btn.disabled = false; }
 });
@@ -453,6 +528,7 @@ $("#cred-form").addEventListener("submit", async (e) => {
   try {
     await api("/api/credentials", { method: "POST", body: JSON.stringify({ current: $("#c-cur").value, username: $("#c-user").value.trim(), password: $("#c-new").value }) });
     typePrompt($("#cred-prompt"), "Credentials updated. Re-authenticate…", "ok");
+    toastSuccess("Passphrase diperbarui. Silakan login ulang.", "Keamanan");
     setTimeout(() => { u.value = $("#c-user").value.trim(); showLogin(false); }, 1200);
   } catch (err) { typePrompt($("#cred-prompt"), err.message, "err"); }
 });
@@ -462,6 +538,7 @@ $("#purge").addEventListener("click", async () => {
   await api("/api/purge", { method: "POST" }).catch(() => {});
   state.lastEvent = 0; state.detail = null; $("#feed").innerHTML = "";
   typePrompt($("#purge-prompt"), "All collected data purged", "ok");
+  toastWarning("Data traffic live dan histori SQLite dihapus. Audit log block/unblock tetap disimpan.", "Purge selesai");
   refreshDevices(); refreshDetail(true);
 });
 
@@ -478,8 +555,8 @@ async function renameIp(ip, current) {
   if (n === null) return;
   try {
     await api("/api/label", { method: "POST", body: JSON.stringify({ ip, name: n.trim() }) });
-  } catch (err) { alert("Failed to save name: " + err.message); return; }
-  typePrompt($("#cmd-prompt"), n.trim() ? `IP ${ip} named "${n.trim()}"` : `Name for IP ${ip} cleared`, "ok");
+  } catch (err) { toastError("Gagal menyimpan nama: " + err.message, "Nama IP"); return; }
+  toastSuccess(n.trim() ? `IP ${ip} sekarang bernama "${n.trim()}"` : `Nama IP ${ip} dihapus`, "Nama IP");
   refreshDevices();
   if (state.target === ip) refreshDetail(true);
 }
@@ -497,11 +574,12 @@ async function blockTarget() {
   const raw = prompt("Block duration in minutes (0 = permanent, 60 = 1 hour):", "60");
   if (raw === null) return;
   const mins = parseInt(raw, 10);
-  if (isNaN(mins) || mins < 0 || mins > 10080) { alert("Durasi tidak valid (0–10080 menit)"); return; }
+  if (isNaN(mins) || mins < 0 || mins > 10080) { toastError("Durasi block tidak valid (0–10080 menit)", "Block IP"); return; }
   try {
     const r = await api("/api/block", { method: "POST", body: JSON.stringify({ ip, duration_minutes: mins }) });
-    alert(r.ok ? (mins ? `Blocked for ${mins} minute(s)` : "Blocked permanently") : "Block failed: " + (r.error || "unknown error"));
-  } catch (err) { alert("Block failed: " + err.message); }
+    if (r.ok) toastSuccess(`${ip} ${mins ? `diblokir selama ${mins} menit` : "diblokir permanen"}`, "Block IP");
+    else toastError("Block failed: " + (r.error || "unknown error"), "Block IP");
+  } catch (err) { toastError("Block failed: " + err.message, "Block IP"); }
   refreshBlocked(); refreshDetail(true);
 }
 async function unblockTarget() {
@@ -509,8 +587,9 @@ async function unblockTarget() {
   if (!confirm(`Unblock IP ${ip} di MikroTik?`)) return;
   try {
     const r = await api("/api/block", { method: "POST", body: JSON.stringify({ ip, unblock: true }) });
-    alert(r.ok ? "Unblocked" : "Unblock failed: " + (r.error || "unknown error"));
-  } catch (err) { alert("Unblock failed: " + err.message); }
+    if (r.ok) toastSuccess(`${ip} berhasil di-unblock dan kembali terhubung`, "Unblock IP");
+    else toastError("Unblock failed: " + (r.error || "unknown error"), "Unblock IP");
+  } catch (err) { toastError("Unblock failed: " + err.message, "Unblock IP"); }
   refreshBlocked(); refreshDetail(true);
 }
 
@@ -543,9 +622,8 @@ async function loadAlertSettings() {
     $("#audit-list").innerHTML = auditRows.map((a) => `<li><span class="al-kind">${esc(a.action)}</span> <b>${esc(a.ip || "-")}</b> ${esc(a.detail)} <small>${fmtTs(a.ts)} · oleh ${esc(a.user || "-")} · ${esc(a.result)}</small></li>`).join("") || '<li class="muted">Belum ada aksi block/unblock.</li>';
   } catch (e) { $("#audit-list").innerHTML = '<li class="muted">Tidak tersedia.</li>'; }
 }
-$("#alert-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const body = {
+function gatherAlertForm() {
+  return {
     enabled: $("#al-enabled").checked,
     telegram_token: $("#al-tg-token").value.trim(),
     telegram_chat_id: $("#al-tg-chat").value.trim(),
@@ -559,17 +637,37 @@ $("#alert-form").addEventListener("submit", async (e) => {
     bandwidth_mbps: parseFloat($("#al-bw").value || "0"),
     offline_minutes: parseInt($("#al-offline").value || "30", 10),
   };
+}
+$("#alert-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
   try {
-    await api("/api/alerts/config", { method: "POST", body: JSON.stringify(body) });
+    await api("/api/alerts/config", { method: "POST", body: JSON.stringify(gatherAlertForm()) });
     typePrompt($("#al-prompt"), "Alert settings saved", "ok");
+    toastSuccess("Pengaturan alert berhasil disimpan", "Alerts");
     loadAlertSettings();
   } catch (err) { typePrompt($("#al-prompt"), err.message, "err"); }
 });
-$("#al-test").addEventListener("click", async () => {
-  typePrompt($("#al-prompt"), "Sending test alert…");
+async function testAlertChannel(channel) {
+  const label = channel === "email" ? "email" : "Telegram";
+  typePrompt($("#al-prompt"), `Sending test ${label}…`);
   try {
-    const r = await api("/api/alerts/test", { method: "POST", body: "{}" });
-    const parts = Object.entries(r.results || {}).map(([k, v]) => `${k}: ${v[0] ? "OK" : "GAGAL (" + (v[1] || "") + ")"}`).join(" · ");
-    typePrompt($("#al-prompt"), parts || "no channel configured", r.ok ? "ok" : "err");
-  } catch (err) { typePrompt($("#al-prompt"), err.message, "err"); }
-});
+    // current (possibly unsaved) form values are sent as overrides, so a
+    // channel can be tested on its own — e.g. email with Telegram left empty
+    const r = await api("/api/alerts/test", { method: "POST", body: JSON.stringify({ ...gatherAlertForm(), channel }) });
+    const res = (r.results || {})[channel];
+    if (res && res[0]) {
+      typePrompt($("#al-prompt"), `Test ${label}: OK`, "ok");
+      const dest = channel === "email" ? $("#al-smtp-to").value.trim() : "chat " + $("#al-tg-chat").value.trim();
+      toastSuccess(`Test ${label} berhasil terkirim ke ${dest}`, "Alerts");
+    } else {
+      const msg = (res && res[1]) || "channel belum dikonfigurasi";
+      typePrompt($("#al-prompt"), `Test ${label} gagal: ${msg}`, "err");
+      toastError(`Test ${label} gagal: ${msg}`, "Alerts");
+    }
+  } catch (err) {
+    typePrompt($("#al-prompt"), err.message, "err");
+    toastError(err.message, "Alerts");
+  }
+}
+$("#al-test-email").addEventListener("click", () => testAlertChannel("email"));
+$("#al-test-telegram").addEventListener("click", () => testAlertChannel("telegram"));

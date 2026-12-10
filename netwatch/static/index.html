@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>NETWATCH Terminal</title>
+  <title>NETWATCH Terminal · ASSYAREF.DEV</title>
   <link rel="icon" type="image/png" href="/icon.png" />
   <link rel="stylesheet" href="/style.css" />
 </head>
@@ -14,7 +14,7 @@
       <header class="panel-head">
         <div class="glyph">&gt;_</div>
         <div>
-          <h1>NETWATCH // SECURE ACCESS TERMINAL</h1>
+          <h1>NETWATCH // SECURE ACCESS TERMINAL <span class="brand">ASSYAREF.DEV</span></h1>
           <p class="sub">CLASSIFIED · AUTHORIZED OPERATORS ONLY</p>
         </div>
       </header>
@@ -36,7 +36,7 @@
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M8.5 12l2.5 2.5 4.5-5"/></svg>
           <span id="login-btn-text">AUTHENTICATE</span>
         </button>
-        <p class="foot" id="login-foot">Credentials are verified by the NETWATCH host. All access is logged.</p>
+        <p class="foot" id="login-foot">Credentials are verified by the NETWATCH host. All access is logged.<br />by <span class="brand-mini">ASSYAREF.DEV</span></p>
       </section>
     </form>
   </div>
@@ -46,7 +46,7 @@
     <header class="topbar">
       <div class="glyph">&gt;_</div>
       <div class="title">
-        <h1>NETWATCH // NETWORK SURVEILLANCE TERMINAL</h1>
+        <h1>NETWATCH // NETWORK SURVEILLANCE TERMINAL <span class="brand">ASSYAREF.DEV</span></h1>
         <p class="sub" id="sysline">CLASSIFIED · LINK ESTABLISHING…</p>
       </div>
       <div class="top-right">
@@ -250,8 +250,10 @@
         <input id="al-offline" type="number" min="1" max="1440" />
         <div class="cmd-row">
           <button type="submit" class="wide">SAVE ALERT SETTINGS</button>
-          <button type="button" class="wide" id="al-test">SEND TEST ALERT</button>
+          <button type="button" class="wide" id="al-test-email">TEST EMAIL</button>
+          <button type="button" class="wide" id="al-test-telegram">TEST TELEGRAM</button>
         </div>
+        <p class="hint">Kedua tombol test memakai isi form saat ini (tidak perlu Save dulu) dan hanya menguji channel yang dipilih — test email tetap bisa jalan walaupun Telegram kosong, dan sebaliknya.</p>
         <p class="prompt" id="al-prompt"></p>
         <h3>RECENT ALERTS</h3>
         <ul id="alerts-list" class="log-list"><li class="muted">…</li></ul>
@@ -271,6 +273,7 @@
       </div>
     </div>
   </div>
+  <div id="toasts" aria-live="polite"></div>
   <script src="/app.js"></script>
 </body>
 </html>
