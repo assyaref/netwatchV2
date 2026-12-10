@@ -8,11 +8,16 @@ from netwatch import router
 class FakeRest:
     """Records calls and plays back canned RouterOS REST responses."""
 
-    def __init__(self, rules_exist=True, entries=None, add_error=None):
+    def __init__(self, rules_exist=True, entries=None, add_error=None,
+                 interfaces=None, addresses=None, routes=None, ping_map=None):
         self.calls = []
         self.rules_exist = rules_exist
         self.entries = entries or []
         self.add_error = add_error
+        self.interfaces = interfaces or []
+        self.addresses = addresses or []
+        self.routes = routes or []
+        self.ping_map = ping_map or {}
 
     def __call__(self, method, path, body=None, query=None):
         self.calls.append((method, path, body, query))
@@ -32,6 +37,14 @@ class FakeRest:
             return {}
         if path == "ip/firewall/address-list/remove":
             return {}
+        if path == "interface/print":
+            return self.interfaces
+        if path == "ip/address/print":
+            return self.addresses
+        if path == "ip/route/print":
+            return self.routes
+        if path == "tool/ping":
+            return self.ping_map.get(body.get("address"), [])
         raise AssertionError(f"unexpected REST path {method} {path}")
 
     def find(self, method, suffix):
@@ -119,6 +132,82 @@ class TestRouterBlock(unittest.TestCase):
         self.assertIsNone(router._fmt_timeout(-5))
         self.assertEqual(router._fmt_timeout(60), "01:00:00")
         self.assertEqual(router._fmt_timeout(1500), "1d01:00:00")
+
+
+class TestIspStatus(unittest.TestCase):
+    def setUp(self):
+        router._isp_cache.update(ts=0.0, data=None)
+
+    def _fake(self):
+        return FakeRest(
+            interfaces=[
+                {"name": "ether1-WAN", "comment": "INTERNET ISP HOSNET", "type": "ether",
+                 "running": "true", "disabled": "false", "rx-byte": "123456789", "tx-byte": "987654"},
+                {"name": "ether2-INDIHOME", "comment": "", "type": "ether",
+                 "running": "true", "disabled": "false", "rx-byte": "555", "tx-byte": "777"},
+                {"name": "ether4-LAN", "comment": "LAN LT.2", "type": "ether",
+                 "running": "true", "disabled": "false", "rx-byte": "999", "tx-byte": "999"},
+            ],
+            addresses=[
+                {"interface": "ether1-WAN", "address": "103.131.245.34/29"},
+                {"interface": "ether2-INDIHOME", "address": "192.168.100.242/24"},
+                {"interface": "ether4-LAN", "address": "192.168.65.3/24"},
+            ],
+            routes=[
+                {"dst-address": "0.0.0.0/0", "gateway": "103.131.238.65", "distance": "1", "active": "true"},
+                {"dst-address": "0.0.0.0/0", "gateway": "192.168.100.1", "distance": "2", "active": "false"},
+                {"dst-address": "103.131.238.64/29", "gateway": "", "in-interface": "ether1-WAN", "active": "true"},
+                {"dst-address": "192.168.100.0/24", "gateway": "", "in-interface": "ether2-INDIHOME", "active": "true"},
+                {"dst-address": "192.168.65.0/24", "gateway": "", "in-interface": "ether4-LAN", "active": "true"},
+            ],
+            ping_map={
+                "103.131.238.65": [{"time": "1ms200us"}, {"time": "0ms800us"}, {"time": "2ms"}],
+                "192.168.100.1": [{"time": "5ms"}],
+            },
+        )
+
+    def test_two_isps_active_gateway_latency_and_cache(self):
+        fake = self._fake()
+        with mock.patch.object(router, "_rest", fake):
+            data = router.isp_status()
+            self.assertTrue(data["ok"])
+            self.assertEqual([i["name"] for i in data["isps"]],
+                             ["ether1-WAN", "ether2-INDIHOME"])  # ether4-LAN excluded
+            primary, secondary = data["isps"]
+            self.assertTrue(primary["default_active"])
+            self.assertEqual(primary["gateway"], "103.131.238.65")
+            self.assertEqual(primary["comment"], "INTERNET ISP HOSNET")
+            self.assertEqual(primary["rx_bytes"], 123456789)
+            self.assertAlmostEqual(primary["ping"]["avg_ms"], 1.33, places=2)
+            self.assertEqual(primary["ping"]["target"], "103.131.238.65")
+            self.assertFalse(secondary["default_active"])
+            self.assertEqual(secondary["gateway"], "192.168.100.1")
+            self.assertEqual(secondary["ping"]["avg_ms"], 5.0)
+            calls_after_first = len(fake.calls)
+            router.isp_status()  # cached: no new REST traffic
+            self.assertEqual(len(fake.calls), calls_after_first)
+            router.isp_status(force=True)  # bypasses cache
+            self.assertGreater(len(fake.calls), calls_after_first)
+
+    def test_duration_parsing(self):
+        self.assertAlmostEqual(router._duration_ms("1s2ms3us"), 1002.003, places=3)
+        self.assertAlmostEqual(router._duration_ms("10ms"), 10.0)
+        self.assertAlmostEqual(router._duration_ms("234us"), 0.234)
+        self.assertIsNone(router._duration_ms(""))
+
+    def test_unconfigured_router(self):
+        with mock.patch.object(router, "_rest", side_effect=router.RouterError("router not configured")):
+            data = router.isp_status(force=True)
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["isps"], [])
+
+
+class TestBaseUrl(unittest.TestCase):
+    def test_http_default_and_https_preserved(self):
+        self.assertEqual(router._base_url({"host": "192.168.65.3"}), "http://192.168.65.3")
+        self.assertEqual(router._base_url({"host": "https://192.168.65.3"}), "https://192.168.65.3")
+        self.assertEqual(router._base_url({"host": "https://192.168.65.3/"}), "https://192.168.65.3")
+        self.assertEqual(router._base_url({"host": "http://192.168.65.3:8080"}), "http://192.168.65.3:8080")
 
 
 if __name__ == "__main__":

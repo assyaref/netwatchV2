@@ -235,6 +235,8 @@ def make_handler(store: Store, auth: Auth, engine: Engine, config: Config):
                 return self._json(200, hist_db.list_audit(_int_arg(q, "limit", 100, 1, 500)))
             if url.path == "/api/alerts/config":
                 return self._json(200, alerts.config_view())
+            if url.path == "/api/isp":
+                return self._json(200, router.isp_status(force=q.get("force") in ("1", "true", "yes")))
             if url.path == "/api/blocked":
                 try:
                     return self._json(200, {"ok": True, "blocked": router.list_blocked()})

@@ -265,6 +265,21 @@ class TestMonitorRules(unittest.TestCase):
         self.assertEqual(len(forb), 1)
         self.assertIn("gambling", forb[0]["detail"])
 
+    def test_isp_failover_alert(self):
+        def isp_state(active_name):
+            return {"ok": True, "isps": [
+                {"name": "ether1-WAN", "default_active": active_name == "ether1-WAN", "gateway": "103.131.238.65"},
+                {"name": "ether2-INDIHOME", "default_active": active_name == "ether2-INDIHOME", "gateway": "192.168.100.1"},
+            ]}
+
+        with mock.patch.object(alertmod._router, "isp_status",
+                               side_effect=[isp_state("ether1-WAN"), isp_state("ether2-INDIHOME")]):
+            self.monitor.poll_once()  # baseline
+            self.monitor.poll_once()  # failover ether1 -> ether2
+        fails = [a for a in self.db.list_alerts() if a["kind"] == "isp_failover"]
+        self.assertEqual(len(fails), 1)
+        self.assertIn("ether2-INDIHOME", fails[0]["detail"])
+
     def test_disabled_alerts_still_log_nothing(self):
         alertmod.save_config({"enabled": False})
         self.store.add_traffic("10.99.0.10", "up", 100, "8.8.8.8", 443, "TCP", None)

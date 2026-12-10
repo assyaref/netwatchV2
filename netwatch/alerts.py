@@ -26,6 +26,7 @@ import urllib.error
 import urllib.request
 from email.message import EmailMessage
 
+from . import router as _router
 from .config import CONFIG_DIR
 
 CONFIG_FILE = CONFIG_DIR / "alerts.json"
@@ -345,6 +346,7 @@ class AlertsMonitor:
         self._seen_online: set[str] = set()
         self._offline_alerted: set[str] = set()
         self._domain_alerted: set[tuple] = set()
+        self._isp_active: tuple | None = None
 
     # -- helpers ---------------------------------------------------------
     def _trigger(self, cfg, kind, ip, title, body, detail, fields=None, summary=None):
@@ -371,6 +373,31 @@ class AlertsMonitor:
         cfg = load_config()
         devices = self.store.list_devices()
         names = {d["ip"]: d for d in devices}
+
+        # ISP failover: the set of interfaces carrying an active default
+        # route changed since the previous poll (isp_status is cached in
+        # router.py, so this costs one REST round per cache window)
+        try:
+            isp = _router.isp_status()
+        except Exception:
+            isp = {}
+        if isp.get("ok"):
+            active_isps = [i for i in isp.get("isps", []) if i.get("default_active")]
+            active = tuple(sorted(i["name"] for i in active_isps))
+            if active:
+                if self._isp_active is not None and active != self._isp_active:
+                    prev = " + ".join(self._isp_active)
+                    cur = " + ".join(active)
+                    gw = active_isps[0].get("gateway", "")
+                    self._trigger(
+                        cfg, "isp_failover", gw,
+                        "[NETWATCH] Jalur ISP berpindah (failover)",
+                        f"Jalur default route berpindah dari {prev} ke {cur}.",
+                        f"failover {prev} -> {cur}",
+                        fields=[("ISP aktif sekarang", cur), ("Sebelumnya", prev),
+                                ("Gateway aktif", gw or "-")],
+                        summary=f"Koneksi internet kini lewat {cur} (sebelumnya {prev}).")
+                self._isp_active = active
 
         # new unknown device
         if self._known_at_start is None:

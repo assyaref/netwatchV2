@@ -167,6 +167,8 @@ function startPolling() {
   state.timers.push(setInterval(refreshTopTalkers, 60000));
   pollAlertToasts();
   state.timers.push(setInterval(pollAlertToasts, 30000));
+  refreshIsp();
+  state.timers.push(setInterval(() => refreshIsp(), 60000));
 }
 function stopPolling() { state.timers.forEach(clearInterval); state.timers = []; }
 
@@ -184,6 +186,41 @@ async function refreshStatus() {
   const up = Math.floor(s.uptime), h = Math.floor(up / 3600), m = Math.floor((up % 3600) / 60);
   $("#sysline").textContent = `v${s.version} · SUBNET ${s.subnets.join(", ")} · IFACE ${s.iface} · ${s.devices} ASSETS · ${s.packets.toLocaleString()} PKTS · UPTIME ${h}h${String(m).padStart(2, "0")}m · ASSYAREF.DEV` + (s.hint ? " · ⚠ CHECK SETTINGS (visibility hint)" : "");
 }
+
+/* ---------------- dual ISP monitor ---------------- */
+function ispCard(i) {
+  const state = (!i.running || i.disabled) ? ["down", "DOWN"] : i.default_active ? ["active", "JALUR AKTIF"] : ["standby", "STANDBY"];
+  const ping = i.ping || {};
+  const lat = ping.avg_ms != null ? `${ping.avg_ms} ms` : (ping.error ? "ping gagal" : "—");
+  const loss = ping.loss_pct != null ? ` <small>(loss ${ping.loss_pct}%)</small>` : "";
+  return `<div class="isp-card isp-${state[0]}">
+    <div class="isp-head"><span class="isp-dot"></span><b>${esc(i.name)}</b><span class="isp-badge">${state[1]}</span></div>
+    ${i.comment ? `<div class="isp-comment">${esc(i.comment)}</div>` : ""}
+    <dl class="isp-facts">
+      <div><dt>GATEWAY</dt><dd>${esc(i.gateway || "—")}</dd></div>
+      <div><dt>LATENCY KE GATEWAY</dt><dd>${esc(lat)}${loss}</dd></div>
+      <div><dt>RX (MASUK KE ROUTER)</dt><dd>${fmtBytes(i.rx_bytes || 0)}</dd></div>
+      <div><dt>TX (KELUAR DARI ROUTER)</dt><dd>${fmtBytes(i.tx_bytes || 0)}</dd></div>
+    </dl>
+    <div class="isp-addrs">${esc((i.addresses || []).join(" · "))}</div>
+  </div>`;
+}
+async function refreshIsp(force = false) {
+  const el = $("#isp-body"); if (!el) return;
+  try {
+    const r = await api("/api/isp" + (force ? "?force=1" : ""));
+    if (!r.ok) {
+      el.innerHTML = `<p class="muted">Monitoring ISP belum aktif — ${esc(r.error || "router belum dikonfigurasi")}. Capture TZSP tetap berjalan seperti biasa.</p>`;
+      return;
+    }
+    el.innerHTML = r.isps.length
+      ? `<div class="isp-grid">${r.isps.map(ispCard).join("")}</div>`
+      : '<p class="muted">Tidak ada interface WAN/ISP terdeteksi di router.</p>';
+  } catch (e) {
+    el.innerHTML = `<p class="muted">Gagal memuat status ISP: ${esc(e.message)}</p>`;
+  }
+}
+$("#isp-refresh").addEventListener("click", () => refreshIsp(true));
 
 /* ---------------- device list ---------------- */
 async function refreshDevices() {

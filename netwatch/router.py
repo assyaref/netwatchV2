@@ -12,6 +12,10 @@ import base64
 import ipaddress
 import json
 import os
+import re
+import ssl
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -46,12 +50,21 @@ def _audit(user, action, ip, detail, result):
         pass  # auditing must never break blocking
 
 
+def _base_url(cfg) -> str:
+    """Router base URL from config host: '192.168.65.3' -> http://..., an explicit
+    http(s):// prefix (e.g. https://192.168.65.3 for api-ssl) is preserved."""
+    host = str(cfg.get("host", "")).strip().rstrip("/")
+    if host.startswith(("http://", "https://")):
+        return host
+    return f"http://{host}"
+
+
 def _rest(method, path, body=None, query=None):
     """One RouterOS REST call. Returns parsed JSON ({} for empty replies)."""
     cfg = _cfg()
     if not cfg:
         raise RouterError("router not configured (missing ~/.netwatch/router.json)")
-    url = f"http://{cfg['host']}/rest/{path}"
+    url = f"{_base_url(cfg)}/rest/{path}"
     if query:
         url += "?" + urllib.parse.urlencode(query)
     data = json.dumps(body).encode() if body is not None else None
@@ -61,7 +74,10 @@ def _rest(method, path, body=None, query=None):
     creds = base64.b64encode(f"{cfg.get('user', '')}:{cfg.get('password', '')}".encode()).decode()
     req.add_header("Authorization", "Basic " + creds)
     try:
-        with urllib.request.urlopen(req, timeout=10) as r:
+        # HTTPS (api-ssl) uses standard certificate verification: it works
+        # with a properly installed router certificate matching the host.
+        ctx = ssl.create_default_context() if url.startswith("https://") else None
+        with urllib.request.urlopen(req, timeout=10, context=ctx) as r:
             raw = r.read().decode("utf-8", "ignore")
             return json.loads(raw) if raw.strip() else {}
     except urllib.error.HTTPError as e:
@@ -169,3 +185,162 @@ def unblock_ip(ip, user: str = "operator") -> dict:
         return {"ok": False, "error": str(e)}
     _audit(user, "unblock", ip, "", "ok")
     return {"ok": True, "ip": ip}
+
+
+# ---------------------------------------------------------------------------
+# Dual-ISP monitoring: which WAN interfaces exist, which carries the active
+# default route, gateway latency/loss per ISP (pinged from the router with
+# that WAN address as source), and cumulative rx/tx counters from the router.
+# Results are cached for ISP_CACHE_SECONDS so polling stays cheap.
+# ---------------------------------------------------------------------------
+ISP_CACHE_SECONDS = 45
+_isp_cache: dict = {"ts": 0.0, "data": None}
+_isp_lock = threading.Lock()
+_DURATION_RE = re.compile(r"(\d+(?:\.\d+)?)(us|ms|s|m)?")
+
+
+def _duration_ms(value) -> float | None:
+    """Parse a RouterOS duration string ('1ms234us', '10ms', '1s2ms') to ms."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    total = 0.0
+    found = False
+    for num, unit in _DURATION_RE.findall(str(value)):
+        if not num:
+            continue
+        found = True
+        n = float(num)
+        total += {"us": n / 1000, "ms": n, "s": n * 1000, "m": n * 60_000, None: n}[unit or "ms"]
+    return total if found else None
+
+
+def _ping_stats(target: str, src: str | None) -> dict:
+    """Ping target from the router (optionally sourced from a WAN address)."""
+    body = {"address": target, "count": "3", "timeout": "2s"}
+    if src:
+        body["src-address"] = src
+    try:
+        result = _rest("POST", "tool/ping", body)
+    except RouterError as e:
+        return {"target": target, "avg_ms": None, "loss_pct": None, "error": str(e)[:160]}
+    entries = result if isinstance(result, list) else [result]
+    times = [t for t in (_duration_ms(e.get("time")) for e in entries if isinstance(e, dict))
+             if t is not None]
+    loss = None
+    for e in entries:
+        if isinstance(e, dict) and e.get("loss") not in (None, ""):
+            try:
+                loss = float(str(e["loss"]).rstrip("%"))
+            except ValueError:
+                pass
+    if loss is None and not times:
+        loss = 100.0
+    return {"target": target,
+            "avg_ms": round(sum(times) / len(times), 2) if times else None,
+            "loss_pct": loss, "error": ""}
+
+
+def isp_status(force: bool = False) -> dict:
+    """Status of each WAN/ISP interface on the configured router (cached)."""
+    now = time.time()
+    with _isp_lock:
+        if not force and _isp_cache["data"] is not None \
+                and now - _isp_cache["ts"] < ISP_CACHE_SECONDS:
+            return _isp_cache["data"]
+    try:
+        interfaces = _rest("GET", "interface/print")
+        addresses = _rest("GET", "ip/address/print")
+        routes = _rest("GET", "ip/route/print")
+    except RouterError as e:
+        data = {"ok": False, "error": str(e), "isps": [], "checked_at": now}
+        with _isp_lock:
+            _isp_cache.update(ts=now, data=data)
+        return data
+    if not isinstance(interfaces, list):
+        interfaces = []
+    if not isinstance(addresses, list):
+        addresses = []
+    if not isinstance(routes, list):
+        routes = []
+
+    addr_by_iface: dict[str, list[str]] = {}
+    for a in addresses:
+        if a.get("interface"):
+            addr_by_iface.setdefault(a["interface"], []).append(a.get("address", ""))
+
+    connected = []  # (network, interface) for mapping a gateway IP to its egress iface
+    for r in routes:
+        gw = (r.get("gateway") or "").strip()
+        if gw or r.get("dst-address") == "0.0.0.0/0":
+            continue
+        iface = (r.get("in-interface") or "").strip()
+        if not iface and r.get("gateway-status"):
+            parts = str(r["gateway-status"]).split()
+            iface = parts[1] if len(parts) > 1 else ""
+        try:
+            connected.append((ipaddress.ip_network(r.get("dst-address", ""), strict=False), iface))
+        except ValueError:
+            continue
+
+    def iface_for_gateway(gw_ip: str) -> str:
+        try:
+            addr = ipaddress.ip_address(gw_ip)
+        except ValueError:
+            return ""
+        best, best_len = "", -1
+        for net, iface in connected:
+            if addr in net and net.prefixlen > best_len:
+                best, best_len = iface, net.prefixlen
+        return best
+
+    default_routes = [r for r in routes if r.get("dst-address") == "0.0.0.0/0"]
+    routes_by_iface: dict[str, list[dict]] = {}
+    for r in default_routes:
+        gw = (r.get("gateway") or "").strip()
+        iface = iface_for_gateway(gw)
+        if iface:
+            routes_by_iface.setdefault(iface, []).append(
+                {"gateway": gw, "distance": r.get("distance", ""),
+                 "active": str(r.get("active", "")).lower() == "true"})
+
+    def is_wan(iface: dict) -> bool:
+        name = iface.get("name", "")
+        label = f"{name} {iface.get('comment', '')}".lower()
+        if name in routes_by_iface:
+            return True
+        return any(w in label for w in ("wan", "indihome", "internet", "isp"))
+
+    isps = []
+    for iface in interfaces:
+        name = iface.get("name", "")
+        if iface.get("type") not in ("ether", None) and not name.startswith("ether"):
+            continue
+        if not is_wan(iface):
+            continue
+        iface_routes = routes_by_iface.get(name, [])
+        active_routes = [r for r in iface_routes if r["active"]]
+        gateway = (active_routes or iface_routes or [{}])[0].get("gateway", "")
+        addrs = addr_by_iface.get(name, [])
+        src = addrs[0].split("/")[0] if addrs else None
+        ping = _ping_stats(gateway, src) if gateway else \
+            {"target": "", "avg_ms": None, "loss_pct": None, "error": "no default gateway"}
+        try:
+            rx = int(iface.get("rx-byte") or 0)
+            tx = int(iface.get("tx-byte") or 0)
+        except (TypeError, ValueError):
+            rx = tx = 0
+        isps.append({
+            "name": name, "comment": iface.get("comment", ""),
+            "running": str(iface.get("running", "")).lower() == "true",
+            "disabled": str(iface.get("disabled", "")).lower() == "true",
+            "addresses": addrs, "gateways": iface_routes,
+            "gateway": gateway, "default_active": bool(active_routes),
+            "rx_bytes": rx, "tx_bytes": tx, "ping": ping,
+        })
+    isps.sort(key=lambda x: (not x["default_active"], x["name"]))
+    data = {"ok": True, "error": "", "isps": isps, "checked_at": now}
+    with _isp_lock:
+        _isp_cache.update(ts=now, data=data)
+    return data
