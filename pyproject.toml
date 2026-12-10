@@ -15,7 +15,6 @@ window = ["pywebview>=5"]
 
 [project.scripts]
 netwatchv2 = "netwatch.server:main"
-netwatchv2-update = "netwatch.updater:main"
 
 [tool.setuptools]
 packages = ["netwatch"]
