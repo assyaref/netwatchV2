@@ -7,6 +7,8 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 
+from . import labels as _ip_labels
+
 SERIES_SECONDS = 180  # bandwidth history window shown in the chart
 MAX_DOMAINS = 2000
 MAX_CONNS = 1500
@@ -198,6 +200,7 @@ class Store:
         up, down = self._rate(d)
         return {
             "ip": d.ip, "mac": d.mac, "hostname": d.hostname,
+            "label": _ip_labels.get_label(d.ip),
             "first_seen": d.first_seen, "last_seen": d.last_seen,
             "bytes_up": d.bytes_up, "bytes_down": d.bytes_down, "packets": d.packets,
             "rate_up": up, "rate_down": down, "domains": len(d.domains),

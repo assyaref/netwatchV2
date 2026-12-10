@@ -231,8 +231,12 @@ def make_handler(store: Store, auth: Auth, engine: Engine, config: Config):
                 store.reset(clear=True)
                 return self._json(200, {"ok": True})
             if url.path == "/api/label":
-                labels.set_label(str(b.get("ip", "")), str(b.get("name", "")))
-                return self._json(200, {"ok": True})
+                ip = str(b.get("ip", "")).strip()
+                try:
+                    label = labels.set_label(ip, str(b.get("name", "")))
+                except ValueError as e:
+                    return self._json(400, {"error": f"Invalid IP address: {e}"})
+                return self._json(200, {"ok": True, "ip": ip, "label": label})
             if url.path == "/api/block":
                 ip = str(b.get("ip", ""))
                 if b.get("unblock"):

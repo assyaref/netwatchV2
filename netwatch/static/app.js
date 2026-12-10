@@ -112,20 +112,23 @@ async function refreshDevices() {
   state.devices = await api("/api/devices").catch(() => state.devices);
   renderDevices();
 }
+function displayName(d) { return d.label || d.hostname || d.mac || "unknown host"; }
 function renderDevices() {
   const f = $("#asset-filter").value.trim().toLowerCase();
-  const list = state.devices.filter((d) => !f || d.ip.includes(f) || (d.hostname || "").toLowerCase().includes(f));
+  const list = state.devices.filter((d) => !f || d.ip.includes(f) || (d.label || "").toLowerCase().includes(f) || (d.hostname || "").toLowerCase().includes(f));
   $("#asset-count").textContent = state.devices.length;
   $("#asset-list").innerHTML = list.map((d) => `
     <li data-ip="${esc(d.ip)}" class="${d.ip === state.target ? "sel" : ""}">
       <span class="dot ${d.online ? "on" : ""}"></span>
       <span class="ip">${esc(d.ip)}</span>
       <span class="rate">↓${fmtRate(d.rate_down)}</span>
-      <span></span><span class="host">${esc(d.hostname || d.mac || "unknown host")}</span>
+      <span></span><span class="host"><span class="dev-name${d.label ? " labeled" : ""}">${esc(displayName(d))}</span> <button class="rename-btn" data-rename="${esc(d.ip)}" title="Beri nama / ganti nama IP ${esc(d.ip)}">✎ nama</button></span>
     </li>`).join("") || '<li class="muted" style="display:block">No devices observed yet…</li>';
 }
 $("#asset-filter").addEventListener("input", renderDevices);
 $("#asset-list").addEventListener("click", (e) => {
+  const rb = e.target.closest("[data-rename]");
+  if (rb) { renameIp(rb.dataset.rename); return; }
   const li = e.target.closest("li[data-ip]"); if (li) { $("#target").value = li.dataset.ip; lockTarget(li.dataset.ip); }
 });
 
@@ -149,7 +152,7 @@ async function refreshDetail(first = false) {
   if (!state.target) return;
   try {
     const d = await api("/api/device?ip=" + encodeURIComponent(state.target));
-    if (first || !state.detail) typePrompt($("#cmd-prompt"), `TARGET LOCKED: ${d.ip}${d.hostname ? " (" + d.hostname + ")" : ""} — live monitoring active`);
+    if (first || !state.detail) { const nm = d.label || d.hostname; typePrompt($("#cmd-prompt"), `TARGET LOCKED: ${d.ip}${nm ? " (" + nm + ")" : ""} — live monitoring active`); }
     state.detail = d; renderDetail();
   } catch (err) {
     if (err.status === 404) {
@@ -166,8 +169,8 @@ function renderDetail() {
   $("#d-ip").textContent = d.ip;
   // action bar
   let bar = $("#d-actions"); if (!bar) { bar = document.createElement("div"); bar.id="d-actions"; bar.style.marginTop="8px"; $("#dossier").appendChild(bar); }
-  bar.innerHTML = `<button onclick="renameTarget()">Rename</button> <button onclick="blockTarget()">Block</button> <button onclick="unblockTarget()">Unblock</button>`;
-  $("#d-host").textContent = d.hostname || "hostname unresolved";
+  bar.innerHTML = `<button onclick="renameTarget()">${d.label ? "✎ " + esc(d.label) + " (rename)" : "✎ Name this IP"}</button> <button onclick="blockTarget()">Block</button> <button onclick="unblockTarget()">Unblock</button>`;
+  $("#d-host").textContent = d.label ? (d.hostname && d.hostname !== d.label ? `${d.label} (${d.hostname})` : d.label) : (d.hostname || "hostname unresolved");
   $("#d-mac").textContent = d.mac || "—";
   $("#d-first").textContent = fmtDate(d.first_seen);
   $("#d-last").textContent = fmtDate(d.last_seen);
@@ -381,6 +384,18 @@ api("/api/session").then((s) => {
   s.authenticated ? showApp() : showLogin(s.setup_required);
 }).catch(() => showLogin());
 
-async function renameTarget(){const n=prompt('Name for '+state.target); if(n){await api('/api/label',{method:'POST',body:JSON.stringify({ip:state.target,name:n})}); refreshDetail();}}
+async function renameIp(ip, current) {
+  const dev = state.devices.find((d) => d.ip === ip);
+  const cur = current || (dev ? dev.label : "") || (state.detail && state.detail.ip === ip ? (state.detail.label || "") : "");
+  const n = prompt(`Name for ${ip} (leave empty to clear)`, cur || "");
+  if (n === null) return;
+  try {
+    await api("/api/label", { method: "POST", body: JSON.stringify({ ip, name: n.trim() }) });
+  } catch (err) { alert("Failed to save name: " + err.message); return; }
+  typePrompt($("#cmd-prompt"), n.trim() ? `IP ${ip} named "${n.trim()}"` : `Name for IP ${ip} cleared`, "ok");
+  refreshDevices();
+  if (state.target === ip) refreshDetail(true);
+}
+async function renameTarget() { renameIp(state.target, state.detail ? state.detail.label : ""); }
 async function blockTarget(){await api('/api/block',{method:'POST',body:JSON.stringify({ip:state.target})}); alert('blocked');}
 async function unblockTarget(){await api('/api/block',{method:'POST',body:JSON.stringify({ip:state.target,unblock:true})}); alert('unblocked');}

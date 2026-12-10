@@ -18,7 +18,7 @@ dibuka, koneksi aktif, dan protokol yang dipakai, secara live.
 | MAC address, hostname | Ethernet, DHCP, reverse DNS | |
 | Log intercept real-time | Semua di atas | |
 
-Fitur lain: daftar semua aset di jaringan, export CSV riwayat situs per perangkat,
+Fitur lain: daftar semua aset di jaringan, **beri nama custom pada IP address** (tombol ✎ nama di daftar aset / tombol nama di detail — nama tampil menggantikan hostname, ikut pencarian, dan tersimpan permanen di `~/.netwatch/labels.json`), export CSV riwayat situs per perangkat,
 login operator (sesi tidak disimpan, kunci 5 menit setelah 5x gagal).
 
 ## Syarat penting: posisi komputer pemantau
