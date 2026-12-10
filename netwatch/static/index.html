@@ -84,7 +84,14 @@
     <main class="grid">
       <aside class="panel assets">
         <div class="panel-title">NETWORK ASSETS <span id="asset-count">0</span></div>
-        <input id="asset-filter" class="mini" placeholder="filter ip / hostname" />
+        <input id="asset-filter" class="mini" placeholder="filter ip / nama / hostname" />
+        <select id="asset-sort" class="mini" title="Urutan daftar aset">
+          <option value="ip-asc">IP Address ↑ (kecil → besar)</option>
+          <option value="ip-desc">IP Address ↓ (besar → kecil)</option>
+          <option value="bandwidth">Bandwidth tertinggi</option>
+          <option value="name">Nama A–Z</option>
+          <option value="last-seen">Terakhir aktif</option>
+        </select>
         <ul id="asset-list"></ul>
       </aside>
 

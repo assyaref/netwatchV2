@@ -72,7 +72,9 @@ function showLogin(setup = false) {
 }
 
 /* ---------------- app state ---------------- */
-const state = { target: null, devices: [], detail: null, lastEvent: 0, tab: "sites", timers: [] };
+const ASSET_SORTS = ["ip-asc", "ip-desc", "bandwidth", "name", "last-seen"];
+const savedSort = (() => { try { return localStorage.getItem("netwatch-asset-sort"); } catch { return null; } })();
+const state = { target: null, devices: [], detail: null, lastEvent: 0, tab: "sites", timers: [], sort: ASSET_SORTS.includes(savedSort) ? savedSort : "ip-asc" };
 
 function showApp() {
   $("#login").classList.add("hidden");
@@ -113,11 +115,24 @@ async function refreshDevices() {
   renderDevices();
 }
 function displayName(d) { return d.label || d.hostname || d.mac || "unknown host"; }
+function compareIp(a, b) { return String(a).localeCompare(String(b), undefined, { numeric: true }); }
+function sortDevices(list) {
+  const byIp = (a, b) => compareIp(a.ip, b.ip);
+  const arr = [...list];
+  switch (state.sort) {
+    case "ip-desc": arr.sort((a, b) => byIp(b, a)); break;
+    case "bandwidth": arr.sort((a, b) => ((b.rate_down || 0) + (b.rate_up || 0)) - ((a.rate_down || 0) + (a.rate_up || 0)) || byIp(a, b)); break;
+    case "name": arr.sort((a, b) => displayName(a).localeCompare(displayName(b), undefined, { sensitivity: "base" }) || byIp(a, b)); break;
+    case "last-seen": arr.sort((a, b) => (b.last_seen || 0) - (a.last_seen || 0) || byIp(a, b)); break;
+    case "ip-asc": default: arr.sort(byIp); break;
+  }
+  return arr;
+}
 function renderDevices() {
   const f = $("#asset-filter").value.trim().toLowerCase();
   const list = state.devices.filter((d) => !f || d.ip.includes(f) || (d.label || "").toLowerCase().includes(f) || (d.hostname || "").toLowerCase().includes(f));
   $("#asset-count").textContent = state.devices.length;
-  $("#asset-list").innerHTML = list.map((d) => `
+  $("#asset-list").innerHTML = sortDevices(list).map((d) => `
     <li data-ip="${esc(d.ip)}" class="${d.ip === state.target ? "sel" : ""}">
       <span class="dot ${d.online ? "on" : ""}"></span>
       <span class="ip">${esc(d.ip)}</span>
@@ -126,6 +141,15 @@ function renderDevices() {
     </li>`).join("") || '<li class="muted" style="display:block">No devices observed yet…</li>';
 }
 $("#asset-filter").addEventListener("input", renderDevices);
+const assetSortSel = $("#asset-sort");
+if (assetSortSel) {
+  assetSortSel.value = state.sort;
+  assetSortSel.addEventListener("change", (e) => {
+    state.sort = ASSET_SORTS.includes(e.target.value) ? e.target.value : "ip-asc";
+    try { localStorage.setItem("netwatch-asset-sort", state.sort); } catch { /* private mode */ }
+    renderDevices();
+  });
+}
 $("#asset-list").addEventListener("click", (e) => {
   const rb = e.target.closest("[data-rename]");
   if (rb) { renameIp(rb.dataset.rename); return; }
