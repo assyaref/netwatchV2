@@ -20,6 +20,39 @@ from .store import Store
 
 HTTP_METHODS = (b"GET ", b"POST ", b"PUT ", b"HEAD ", b"DELETE ", b"PATCH ", b"OPTIONS ")
 
+# --- TZSP (MikroTik packet-sniffer streaming, UDP port 37008) -----------------
+# Wire format: Version(1) Type(1) EncapsulatedProtocol(2, big-endian), then
+# tagged fields [Tag(1) Length(1) Value(Length)] terminated by TAG_END (0x01,
+# no length/value), then the encapsulated frame. MikroTik sends Ethernet
+# frames (protocol 0x0001) for /tool sniffer streaming, e.g.
+# 01 00 00 01 01 <dst-mac><src-mac><ethertype><IP...>
+TZSP_UDP_PORT = 37008
+TZSP_TAG_END = 0x01
+TZSP_TAG_PADDING = 0x00
+TZSP_ENCAP_ETHERNET = 0x0001
+TZSP_ENCAP_DOT11 = 0x0012
+
+
+def parse_tzsp(data: bytes) -> tuple[int, bytes] | None:
+    """Split a TZSP datagram into (encapsulated_protocol, frame), or None."""
+    if len(data) < 5:
+        return None
+    proto = struct.unpack("!H", data[2:4])[0]
+    i = 4
+    while i < len(data):
+        tag = data[i]
+        i += 1
+        if tag == TZSP_TAG_END:
+            return proto, data[i:]
+        if tag == TZSP_TAG_PADDING:
+            continue
+        if i >= len(data):
+            return None  # length byte missing: truncated/malformed
+        i += 1 + data[i]  # skip length byte + value
+        if i > len(data):
+            return None
+    return None  # no END tag: not (complete) TZSP
+
 
 def parse_sni(payload: bytes) -> str | None:
     """Extract server_name from a TLS ClientHello record, or None."""
@@ -74,6 +107,46 @@ class Capture:
         self._resolver = ThreadPoolExecutor(max_workers=4)
         self._resolved: set[str] = set()
         self._lock = threading.Lock()
+        # Diagnostics: lets the UI warn when only this device's traffic is
+        # visible (the classic symptom of capturing on a switched network
+        # without port mirroring / a TZSP stream from the router).
+        self.packets_seen = 0
+        self.tzsp_packets = 0
+        self.local_ips_seen: set[str] = set()
+
+    def stats(self) -> dict:
+        with self._lock:
+            return {"packets": self.packets_seen, "tzsp_packets": self.tzsp_packets,
+                    "distinct_local": len(self.local_ips_seen),
+                    "local_ips": sorted(self.local_ips_seen)}
+
+    def handle_tzsp_datagram(self, data: bytes) -> bool:
+        """Feed one TZSP datagram (MikroTik streaming) into the store."""
+        parsed = parse_tzsp(data)
+        if parsed is None:
+            return False
+        proto, frame = parsed
+        with self._lock:
+            self.tzsp_packets += 1
+        try:
+            from scapy.layers.inet import IP
+            from scapy.layers.l2 import Ether
+
+            if proto == TZSP_ENCAP_ETHERNET:
+                pkt = Ether(frame)
+            elif proto == TZSP_ENCAP_DOT11:
+                from scapy.layers.dot11 import Dot11
+                pkt = Dot11(frame)
+            elif frame and frame[0] >> 4 in (4, 6):
+                pkt = IP(frame)  # non-standard router sending raw IP
+            else:
+                pkt = Ether(frame)
+            if IP not in pkt:
+                return False
+            self._handle(pkt, tzsp=True)
+            return True
+        except Exception:
+            return False
 
     def start(self) -> None:
         from scapy.all import AsyncSniffer, conf  # imported lazily: needs root/capture rights
@@ -125,33 +198,12 @@ class Capture:
     def _handle(self, pkt, tzsp: bool = False) -> None:
         from scapy.layers.dhcp import DHCP
         from scapy.layers.dns import DNS, DNSRR
-        from scapy.layers.inet import IP, TCP, UDP, Raw
+        from scapy.layers.inet import IP, TCP, UDP  # Raw lives in scapy.packet, not .inet
         from scapy.layers.l2 import Ether
 
-        # TZSP decapsulation (MikroTik packet sniffer streaming)
-        if UDP in pkt and (pkt[UDP].dport == 37008 or pkt[UDP].sport == 37008):
-            raw = bytes(pkt[UDP].payload)
-            # TZSP header: version(1) type(1) proto(2) then tags until 0x01
-            i = 4
-            while i < len(raw):
-                tag = raw[i]; i += 1
-                if tag == 0x01:
-                    break
-                if tag in (0x02, 0x03):  # FCS / RSSI etc with 1-byte value
-                    i += 1
-                elif tag in (0x04,):  # 4-byte
-                    i += 4
-                else:
-                    # unknown tag: stop
-                    break
-            inner = raw[i:]
-            try:
-                ipkt = IP(inner)
-                if IP in ipkt:
-                    self._handle(ipkt, tzsp=True)
-                    return
-            except Exception:
-                pass
+        # TZSP decapsulation (MikroTik packet sniffer streaming to this PC)
+        if UDP in pkt and (pkt[UDP].dport == TZSP_UDP_PORT or pkt[UDP].sport == TZSP_UDP_PORT):
+            self.handle_tzsp_datagram(bytes(pkt[UDP].payload))
             return
         if IP not in pkt:
             return
@@ -160,6 +212,12 @@ class Capture:
         src_local, dst_local = self.store.is_local(src), self.store.is_local(dst)
         if not tzsp and not (src_local or dst_local):
             return
+        with self._lock:
+            self.packets_seen += 1
+            if src_local:
+                self.local_ips_seen.add(src)
+            if dst_local:
+                self.local_ips_seen.add(dst)
 
         proto, sport, dport, payload = "IP", 0, 0, b""
         if TCP in pkt:
@@ -171,6 +229,11 @@ class Capture:
 
         smac = pkt[Ether].src if Ether in pkt else None
         dmac = pkt[Ether].dst if Ether in pkt else None
+        # MikroTik sends all-zero MACs when sniffing interfaces without L2 info.
+        if smac == "00:00:00:00:00:00":
+            smac = None
+        if dmac == "00:00:00:00:00:00":
+            dmac = None
 
         if src_local:
             # When capturing on the gateway, src MAC of outbound packets is the device itself.
@@ -221,3 +284,83 @@ class Capture:
             http = parse_http(payload)
             if http:
                 self.store.add_domain(src, http[0], "http", path=http[1], remote_ip=dst)
+
+
+class TzspReceiver:
+    """Plain UDP listener for a MikroTik TZSP stream (no Npcap/Admin needed).
+
+    The router does the sniffing at the gateway, where it sees every device;
+    this socket only receives the forwarded frames on UDP 37008.
+    """
+
+    def __init__(self, capture: Capture, host: str = "0.0.0.0", port: int = TZSP_UDP_PORT):
+        self.capture = capture
+        self.host = host
+        self.port = port
+        self.sock: socket.socket | None = None
+        self.thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self.packets = 0
+        self.last_seen: float | None = None
+
+    def start(self) -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((self.host, self.port))
+        except OSError as e:
+            sock.close()
+            raise OSError(
+                f"Cannot listen on UDP {self.host}:{self.port} ({e}). "
+                "Port 37008 may already be in use by another NETWATCH instance.") from e
+        sock.settimeout(0.5)
+        self.sock = sock
+        self.port = sock.getsockname()[1]  # resolves port=0 (tests/ephemeral)
+        self._stop.clear()
+        self.thread = threading.Thread(target=self._loop, daemon=True, name="tzsp-receiver")
+        self.thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set() and self.sock is not None:
+            try:
+                data, _addr = self.sock.recvfrom(65535)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self.packets += 1
+            self.last_seen = time.time()
+            self.capture.handle_tzsp_datagram(data)
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+        if self.thread is not None:
+            self.thread.join(timeout=2)
+            self.thread = None
+
+    def stats(self) -> dict:
+        return {"tzsp_packets": self.packets, "tzsp_port": self.port,
+                "tzsp_last_seen": self.last_seen}
+
+
+class TzspSource:
+    """Engine source for ROUTER/TZSP mode: Capture fed only by the UDP stream."""
+
+    def __init__(self, store: Store, host: str = "0.0.0.0", port: int = TZSP_UDP_PORT):
+        self.capture = Capture(store)
+        self.receiver = TzspReceiver(self.capture, host, port)
+
+    def start(self) -> None:
+        self.receiver.start()
+
+    def stop(self) -> None:
+        self.receiver.stop()
+
+    def stats(self) -> dict:
+        return {**self.capture.stats(), **self.receiver.stats()}

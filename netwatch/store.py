@@ -115,7 +115,7 @@ class Store:
             ts = _now()
             d.last_seen = ts
             d.packets += 1
-            if mac and d.mac != mac:
+            if mac and mac != "00:00:00:00:00:00" and d.mac != mac:
                 d.mac = mac
             b = d._bucket(ts)
             if direction == "up":

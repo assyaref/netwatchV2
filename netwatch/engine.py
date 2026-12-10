@@ -38,6 +38,12 @@ class Engine:
                 if mode == "demo":
                     from .demo import Demo
                     src = Demo(self.store)
+                elif mode == "tzsp":
+                    # Router (e.g. MikroTik) sniffs at the gateway and streams
+                    # TZSP frames to UDP 37008 on this PC: sees every device,
+                    # no local sniffing / Npcap / Admin needed.
+                    from .capture import TzspSource
+                    src = TzspSource(self.store)
                 else:
                     from .capture import Capture
                     src = Capture(self.store, iface or None)
@@ -61,9 +67,32 @@ class Engine:
         mode = self.active.get("mode", "live")
         if self.error:
             label = "OFFLINE"
+        elif mode == "demo":
+            label = "DEMO / SIMULATION"
+        elif mode == "tzsp":
+            label = "TZSP / ROUTER STREAM"
         else:
-            label = "DEMO / SIMULATION" if mode == "demo" else "LIVE CAPTURE"
-        return {"mode": label, "iface": self.active.get("iface") or "default", "error": self.error}
+            label = "LIVE CAPTURE"
+        stats: dict = {}
+        if self.source is not None and hasattr(self.source, "stats"):
+            try:
+                stats = self.source.stats()
+            except Exception:
+                stats = {}
+        hint = None
+        if not self.error and self.source is not None:
+            if mode == "tzsp" and not stats.get("tzsp_packets"):
+                hint = ("Waiting for TZSP stream on UDP 37008. On the MikroTik run: "
+                        "/tool sniffer set streaming-enabled=yes streaming-server=<IP-PC-ini>:37008 "
+                        "filter-stream=yes, then /tool sniffer start. Allow inbound UDP 37008 "
+                        "in Windows Firewall.")
+            elif mode == "live" and stats.get("packets", 0) >= 200 and stats.get("distinct_local", 99) <= 1:
+                hint = ("Only this device is visible. On a switched network a PC only receives its own "
+                        "traffic — enabling promiscuous mode does not change that. Use ROUTER TZSP mode "
+                        "(MikroTik streaming, see README), port mirroring on a managed switch, or run "
+                        "NETWATCH on the gateway.")
+        return {"mode": label, "iface": self.active.get("iface") or "default",
+                "error": self.error, "hint": hint, "capture_stats": stats}
 
 
 def _friendly(e: Exception) -> str:

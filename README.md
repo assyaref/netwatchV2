@@ -24,14 +24,35 @@ login operator (sesi tidak disimpan, kunci 5 menit setelah 5x gagal).
 ## Syarat penting: posisi komputer pemantau
 
 Aplikasi ini **hanya bisa melihat lalu lintas yang benar-benar melewati kartu jaringan
-komputer tempat ia berjalan**. Di jaringan switch biasa, PC biasa hanya melihat trafiknya
-sendiri. Pilih salah satu:
+komputer tempat ia berjalan**. Di jaringan switch/AP biasa, sebuah PC hanya menerima
+trafiknya sendiri (switch meneruskan unicast hanya ke port tujuan, Wi-Fi mengisolasi
+klien) — jadi mode **LIVE CAPTURE di PC biasa hanya akan menampilkan IP PC itu sendiri**.
+Mengaktifkan *promiscuous mode* tidak mengubahnya. Gejala ini sekarang terdeteksi
+otomatis: dashboard menampilkan hint “Only this device is visible” di mode LIVE bila
+setelah ≥200 paket hanya 1 IP lokal yang terlihat. Pilih salah satu:
 
-1. **Port mirroring / SPAN** (disarankan) — di managed switch, mirror port uplink ke router
-   ke port tempat komputer NETWATCH dicolok.
-2. **Jalankan di gateway** — mini PC Linux yang menjadi router/gateway kantor.
-3. **Router yang bisa mirror trafik** — misalnya MikroTik *Packet Sniffer → streaming* /
-   *mangle action=sniff-tzsp* ke komputer NETWATCH, atau OpenWrt dengan port mirror.
+1. **Mode ROUTER TZSP + MikroTik (disarankan bila gateway-nya MikroTik)** — router yang
+   sniffing di gateway lalu streaming frame semua perangkat ke UDP 37008 di PC NETWATCH.
+   NETWATCH tidak perlu Npcap/Admin untuk mode ini. Di MikroTik (IP-PC = IP LAN komputer
+   yang menjalankan NETWATCH):
+
+   ```
+   /tool sniffer set streaming-enabled=yes streaming-server=<IP-PC>:37008 filter-stream=yes filter-interface=bridge
+   /tool sniffer start
+   ```
+
+   Lalu di NETWATCH: Settings → mode **ROUTER TZSP** → APPLY. Izinkan inbound
+   **UDP 37008** di Windows Firewall. Bila trafik tetap tidak masuk, dashboard
+   menampilkan hint “Waiting for TZSP stream…”. (`filter-stream=yes` mencegah loop
+   streaming meng-capture stream-nya sendiri; berhenti dengan `/tool sniffer stop`.)
+2. **Port mirroring / SPAN** — di managed switch, mirror port uplink ke router
+   (atau VLAN kantor) ke port tempat komputer NETWATCH dicolok, lalu pakai mode
+   **LIVE CAPTURE** dan pilih interface port mirror tersebut.
+3. **Jalankan di gateway** — mini PC Linux yang menjadi router/gateway kantor,
+   pakai mode **LIVE CAPTURE** di interface LAN-nya.
+
+> Mode **LIVE CAPTURE** tetap berguna untuk memantau satu PC tertentu (mis. laptop
+> yang mencurigakan) tanpa mengubah jaringan sama sekali.
 
 > Bila browser memakai **DNS-over-HTTPS** atau **VPN**, domain via DNS tidak terlihat
 > (SNI biasanya masih terlihat, kecuali VPN). Matikan DoH via kebijakan browser/GPO
@@ -124,7 +145,7 @@ netwatch/
   netwatch/server.py    # HTTP server, API JSON, login
   netwatch/config.py    # pengaturan tersimpan + deteksi interface
   netwatch/engine.py    # start/stop capture sesuai pengaturan
-  netwatch/capture.py   # sniffing (scapy): DNS, TLS SNI, HTTP, DHCP
+  netwatch/capture.py   # sniffing (scapy) + receiver TZSP MikroTik (UDP 37008): DNS, TLS SNI, HTTP, DHCP
   netwatch/store.py     # statistik per perangkat (in-memory)
   netwatch/demo.py      # generator trafik simulasi
   netwatch/window.py    # jendela desktop (pywebview / Edge app mode)

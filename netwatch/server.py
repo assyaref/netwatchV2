@@ -198,8 +198,8 @@ def make_handler(store: Store, auth: Auth, engine: Engine, config: Config):
 
             if url.path == "/api/config":
                 mode = b.get("mode", config["mode"])
-                if mode not in ("live", "demo"):
-                    return self._json(400, {"error": "mode must be live or demo"})
+                if mode not in ("live", "demo", "tzsp"):
+                    return self._json(400, {"error": "mode must be live, demo or tzsp"})
                 iface = str(b.get("iface", config["iface"]) or "")
                 try:
                     subnets = validate_subnets(list(b.get("subnets", config["subnets"]) or []))
@@ -299,6 +299,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--subnet", action="append", help="Override office LAN range (CIDR), repeatable")
     p.add_argument("--iface", help="Override network interface to capture on")
     p.add_argument("--demo", action="store_true", help="Start in demo (simulated traffic) mode")
+    p.add_argument("--tzsp", action="store_true",
+                   help="Start in ROUTER TZSP mode: receive MikroTik packet-sniffer stream on UDP 37008 (no Npcap/Admin needed)")
     p.add_argument("--host", default="127.0.0.1", help="Dashboard bind address (default 127.0.0.1)")
     p.add_argument("--port", type=int, default=8787)
     p.add_argument("--no-window", action="store_true",
@@ -316,7 +318,7 @@ def main(argv: list[str] | None = None) -> None:
     if os.environ.get("NETWATCH_PASS") and not config.has_password:
         config.set_password(os.environ.get("NETWATCH_USER", "admin"), os.environ["NETWATCH_PASS"])
 
-    mode = "demo" if a.demo else config["mode"]
+    mode = "tzsp" if a.tzsp else "demo" if a.demo else config["mode"]
     iface = a.iface if a.iface is not None else config["iface"]
     subnets = a.subnet if a.subnet else config["subnets"]
 

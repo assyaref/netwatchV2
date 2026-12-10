@@ -98,12 +98,13 @@ $("#logout").addEventListener("click", async () => { await api("/api/logout", { 
 async function refreshStatus() {
   const s = await api("/api/status").catch(() => null); if (!s) return;
   const b = $("#mode-badge");
-  b.textContent = s.mode; b.classList.toggle("live", s.mode.startsWith("LIVE"));
+  b.textContent = s.mode; b.classList.toggle("live", s.mode.startsWith("LIVE") || s.mode.startsWith("TZSP"));
+  b.title = s.hint || "";
   $("#engine-alert").classList.toggle("hidden", !s.error);
   $("#pw-alert").classList.toggle("hidden", !s.default_password);
   if (s.error) $("#engine-alert-text").textContent = s.error;
   const up = Math.floor(s.uptime), h = Math.floor(up / 3600), m = Math.floor((up % 3600) / 60);
-  $("#sysline").textContent = `v${s.version} · SUBNET ${s.subnets.join(", ")} · IFACE ${s.iface} · ${s.devices} ASSETS · ${s.packets.toLocaleString()} PKTS · UPTIME ${h}h${String(m).padStart(2, "0")}m`;
+  $("#sysline").textContent = `v${s.version} · SUBNET ${s.subnets.join(", ")} · IFACE ${s.iface} · ${s.devices} ASSETS · ${s.packets.toLocaleString()} PKTS · UPTIME ${h}h${String(m).padStart(2, "0")}m` + (s.hint ? " · ⚠ CHECK SETTINGS (visibility hint)" : "");
 }
 
 /* ---------------- device list ---------------- */
@@ -273,6 +274,7 @@ async function openSettings() {
   $("#c-user").value = c.user; $("#c-cur").value = $("#c-new").value = $("#c-new2").value = "";
   renderMode(); renderChips();
   if (c.error) typePrompt($("#capture-prompt"), c.error, "err");
+  else if (c.hint) typePrompt($("#capture-prompt"), c.hint, "err");
   loadIfaces();
 }
 $("#open-settings").addEventListener("click", openSettings);
@@ -288,6 +290,7 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeSetti
 function renderMode() {
   document.querySelectorAll("#mode-seg button").forEach((b) => b.classList.toggle("active", b.dataset.mode === settings.mode));
   $("#live-fields").classList.toggle("hidden", settings.mode !== "live");
+  $("#tzsp-hint").classList.toggle("hidden", settings.mode !== "tzsp");
 }
 $("#mode-seg").addEventListener("click", (e) => {
   const b = e.target.closest("button[data-mode]"); if (!b) return;

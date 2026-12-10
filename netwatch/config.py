@@ -16,7 +16,7 @@ DEFAULT_USER = "admin"
 DEFAULT_PASS = "admin123"
 
 DEFAULTS = {
-    "mode": "live",          # "live" | "demo"
+    "mode": "live",          # "live" (local sniff) | "tzsp" (router stream) | "demo"
     "iface": "",             # "" = system default interface
     "subnets": [],           # [] = auto-detect from the interface
     "user": "admin",

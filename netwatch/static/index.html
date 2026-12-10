@@ -166,6 +166,7 @@
         <label>MODE</label>
         <div class="seg" id="mode-seg">
           <button type="button" data-mode="live">● LIVE CAPTURE</button>
+          <button type="button" data-mode="tzsp">◉ ROUTER TZSP</button>
           <button type="button" data-mode="demo">◌ DEMO / SIMULATION</button>
         </div>
 
@@ -174,6 +175,11 @@
           <select id="iface-select"></select>
           <p class="hint" id="iface-hint"></p>
         </div>
+
+        <p class="hint hidden" id="tzsp-hint">Router (MikroTik) yang sniffing di gateway lalu
+          streaming TZSP ke UDP 37008 di PC ini — semua perangkat terlihat, tanpa Npcap/Admin.
+          Di MikroTik: <code>/tool sniffer set streaming-enabled=yes streaming-server=&lt;IP-PC&gt;:37008 filter-stream=yes</code>
+          lalu <code>/tool sniffer start</code>. Izinkan inbound UDP 37008 di Windows Firewall.</p>
 
         <label for="subnet-input">OFFICE SUBNETS</label>
         <div class="chips" id="subnet-chips"></div>
