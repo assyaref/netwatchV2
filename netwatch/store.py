@@ -77,6 +77,10 @@ class Store:
         self._event_id = 0
         self.started = _now()
         self.packets_total = 0
+        # Deltas for the persistent history recorder (drained periodically):
+        # ip -> [bytes_up, bytes_down, packets]; (ip, domain) -> [hits, bytes]
+        self._pending_traffic: dict[str, list] = {}
+        self._pending_domains: dict[tuple, list] = {}
 
     def reset(self, subnets: list[str] | None = None, clear: bool = True) -> None:
         with self.lock:
@@ -86,6 +90,17 @@ class Store:
                 self.devices.clear()
                 self.events.clear()
                 self.packets_total = 0
+                self._pending_traffic.clear()
+                self._pending_domains.clear()
+
+    def drain_deltas(self) -> tuple[list, list]:
+        """Atomically take accumulated history deltas since the last drain."""
+        with self.lock:
+            traffic = [(ip, v[0], v[1], v[2]) for ip, v in self._pending_traffic.items()]
+            domains = [(ip, dom, v[0], v[1]) for (ip, dom), v in self._pending_domains.items()]
+            self._pending_traffic = {}
+            self._pending_domains = {}
+            return traffic, domains
 
     # ---- helpers -------------------------------------------------------
     def is_local(self, ip: str) -> bool:
@@ -126,6 +141,9 @@ class Store:
             else:
                 d.bytes_down += nbytes
                 b[2] += nbytes
+            pend = self._pending_traffic.setdefault(local_ip, [0, 0, 0])
+            pend[0 if direction == "up" else 1] += nbytes
+            pend[2] += 1
             label = _proto_label(proto, remote_port)
             d.protocols[label] = d.protocols.get(label, 0) + nbytes
 
@@ -147,6 +165,8 @@ class Store:
             dom = d.dns_map.get(remote_ip)
             if dom and dom in d.domains:
                 d.domains[dom].bytes += nbytes
+                dp = self._pending_domains.setdefault((local_ip, dom), [0, 0])
+                dp[1] += nbytes
 
     def add_domain(self, local_ip: str, domain: str, source: str, path: str | None = None,
                    remote_ip: str | None = None) -> None:
@@ -169,6 +189,7 @@ class Store:
                 self._event(local_ip, source, f"{source.upper()} → {domain}")
             s.hits += 1
             s.last = ts
+            self._pending_domains.setdefault((local_ip, domain), [0, 0])[0] += 1
             if source != "dns":
                 s.source = source  # SNI/HTTP are stronger evidence than a DNS lookup
             if path:

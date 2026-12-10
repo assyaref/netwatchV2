@@ -12,6 +12,9 @@ class Engine:
         self.store = store
         self.config = config
         self.source = None
+        self.history_db = None
+        self.recorder = None
+        self.monitor = None
         self.error: str | None = None
         self.active: dict = {}
         self.lock = threading.Lock()
@@ -48,6 +51,15 @@ class Engine:
                     from .capture import Capture
                     src = Capture(self.store, iface or None)
                 src.start()
+                if mode in ("live", "tzsp"):
+                    # Persistent history + alert monitor (not for demo data)
+                    from .alerts import AlertsMonitor
+                    from .history import HistoryDB, HistoryRecorder
+                    self.history_db = HistoryDB()
+                    self.recorder = HistoryRecorder(self.store, self.history_db)
+                    self.recorder.start()
+                    self.monitor = AlertsMonitor(self.store, self.history_db)
+                    self.monitor.start()
             except Exception as e:  # PermissionError, Npcap missing, bad iface, ...
                 self.error = _friendly(e)
                 self.active = {"mode": mode, "iface": iface, "subnets": subnets}
@@ -62,6 +74,24 @@ class Engine:
             except Exception:
                 pass
             self.source = None
+        if self.monitor is not None:
+            try:
+                self.monitor.stop()
+            except Exception:
+                pass
+            self.monitor = None
+        if self.recorder is not None:
+            try:
+                self.recorder.stop()  # final flush to SQLite
+            except Exception:
+                pass
+            self.recorder = None
+        if self.history_db is not None:
+            try:
+                self.history_db.close()
+            except Exception:
+                pass
+            self.history_db = None
 
     def meta(self) -> dict:
         mode = self.active.get("mode", "live")
@@ -91,8 +121,15 @@ class Engine:
                         "traffic — enabling promiscuous mode does not change that. Use ROUTER TZSP mode "
                         "(MikroTik streaming, see README), port mirroring on a managed switch, or run "
                         "NETWATCH on the gateway.")
+        try:
+            from .alerts import load_config as _alert_cfg
+            alerts_enabled = bool(_alert_cfg().get("enabled"))
+        except Exception:
+            alerts_enabled = False
         return {"mode": label, "iface": self.active.get("iface") or "default",
-                "error": self.error, "hint": hint, "capture_stats": stats}
+                "error": self.error, "hint": hint, "capture_stats": stats,
+                "history_enabled": self.recorder is not None,
+                "alerts_enabled": alerts_enabled}
 
 
 def _friendly(e: Exception) -> str:

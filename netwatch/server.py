@@ -21,8 +21,9 @@ from urllib.parse import parse_qs, urlparse
 from .config import DEFAULT_PASS, Config, list_interfaces, validate_subnets
 from ._version import __version__
 from .engine import Engine
+from .history import HistoryDB
 from .store import Store
-from . import labels, router
+from . import alerts, labels, router
 
 STATIC = Path(__file__).parent / "static"
 SESSION_TTL = 8 * 3600
@@ -90,6 +91,14 @@ def _cookie(token: str) -> str:
 
 
 def make_handler(store: Store, auth: Auth, engine: Engine, config: Config):
+    hist_db = HistoryDB()
+
+    def _int_arg(q, name, default, lo, hi):
+        try:
+            return max(lo, min(hi, int(q.get(name, default))))
+        except (TypeError, ValueError):
+            return default
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "NETWATCH"
 
@@ -146,6 +155,7 @@ def make_handler(store: Store, auth: Auth, engine: Engine, config: Config):
                 return self._json(401, {"error": "unauthorized"})
             if url.path == "/api/status":
                 return self._json(200, {**store.status(), **engine.meta(), "version": __version__,
+                                        "history": hist_db.status(),
                                         "default_password": bool(config.data.get("default_password"))})
             if url.path == "/api/devices":
                 return self._json(200, store.list_devices())
@@ -161,6 +171,34 @@ def make_handler(store: Store, auth: Auth, engine: Engine, config: Config):
                 return self._json(200, list_interfaces())
             if url.path == "/api/labels":
                 return self._json(200, labels.all_labels())
+            if url.path == "/api/history/series":
+                return self._json(200, {"ip": q.get("ip", ""),
+                                        "hours": _int_arg(q, "hours", 24, 1, 720),
+                                        "points": hist_db.series(q.get("ip", ""), _int_arg(q, "hours", 24, 1, 720))})
+            if url.path == "/api/history/top-talkers":
+                hours_by_ip = {d["ip"]: d for d in store.list_devices()}
+                rows = []
+                for r in hist_db.top_talkers(days=_int_arg(q, "days", 7, 1, 90),
+                                             limit=_int_arg(q, "limit", 20, 1, 100)):
+                    live = hours_by_ip.get(r["ip"]) or {}
+                    rows.append({**r, "label": labels.get_label(r["ip"]),
+                                 "hostname": live.get("hostname")})
+                return self._json(200, rows)
+            if url.path == "/api/history/domains":
+                return self._json(200, hist_db.top_domains(
+                    ip=q.get("ip") or None, days=_int_arg(q, "days", 7, 1, 90),
+                    limit=_int_arg(q, "limit", 20, 1, 100)))
+            if url.path == "/api/alerts":
+                return self._json(200, hist_db.list_alerts(_int_arg(q, "limit", 100, 1, 500)))
+            if url.path == "/api/audit":
+                return self._json(200, hist_db.list_audit(_int_arg(q, "limit", 100, 1, 500)))
+            if url.path == "/api/alerts/config":
+                return self._json(200, alerts.config_view())
+            if url.path == "/api/blocked":
+                try:
+                    return self._json(200, {"ok": True, "blocked": router.list_blocked()})
+                except router.RouterError as e:
+                    return self._json(200, {"ok": False, "blocked": [], "error": str(e)})
             return self._json(404, {"error": "not found"})
 
         def do_POST(self):
@@ -227,8 +265,49 @@ def make_handler(store: Store, auth: Auth, engine: Engine, config: Config):
                 return self._json(200, {"ok": True, "relogin": True},
                                   {"Set-Cookie": "nw_session=; Max-Age=0; Path=/"})
 
+            if url.path == "/api/alerts/config":
+                updates: dict = {}
+                if "enabled" in b:
+                    updates["enabled"] = bool(b["enabled"])
+                if "smtp_ssl" in b:
+                    updates["smtp_ssl"] = bool(b["smtp_ssl"])
+                for k in ("telegram_chat_id", "smtp_host", "smtp_user", "smtp_from", "smtp_to"):
+                    if k in b:
+                        updates[k] = str(b[k] or "").strip()
+                # empty/masked secret fields keep the stored secret unchanged
+                for k in ("telegram_token", "smtp_password"):
+                    v = str(b.get(k) or "").strip()
+                    if v and v != "••••••":
+                        updates[k] = v
+                if "smtp_port" in b:
+                    try:
+                        updates["smtp_port"] = int(b["smtp_port"])
+                    except (TypeError, ValueError):
+                        return self._json(400, {"error": "smtp_port must be a number"})
+                if "bandwidth_mbps" in b:
+                    try:
+                        updates["bandwidth_threshold_bps"] = int(float(b["bandwidth_mbps"]) * 1_000_000)
+                    except (TypeError, ValueError):
+                        return self._json(400, {"error": "bandwidth_mbps must be a number"})
+                if "bandwidth_threshold_bps" in b:
+                    try:
+                        updates["bandwidth_threshold_bps"] = int(b["bandwidth_threshold_bps"])
+                    except (TypeError, ValueError):
+                        return self._json(400, {"error": "bandwidth_threshold_bps must be a number"})
+                if "offline_minutes" in b:
+                    try:
+                        updates["offline_minutes"] = int(b["offline_minutes"])
+                    except (TypeError, ValueError):
+                        return self._json(400, {"error": "offline_minutes must be a number"})
+                alerts.save_config(updates)
+                return self._json(200, {"ok": True, **alerts.config_view()})
+
+            if url.path == "/api/alerts/test":
+                return self._json(200, alerts.send_test())
+
             if url.path == "/api/purge":
                 store.reset(clear=True)
+                hist_db.purge()  # traffic/domain/seen/alert history; audit log is kept
                 return self._json(200, {"ok": True})
             if url.path == "/api/label":
                 ip = str(b.get("ip", "")).strip()
@@ -238,10 +317,17 @@ def make_handler(store: Store, auth: Auth, engine: Engine, config: Config):
                     return self._json(400, {"error": f"Invalid IP address: {e}"})
                 return self._json(200, {"ok": True, "ip": ip, "label": label})
             if url.path == "/api/block":
-                ip = str(b.get("ip", ""))
+                ip = str(b.get("ip", "")).strip()
                 if b.get("unblock"):
-                    return self._json(200, router.unblock_ip(ip))
-                return self._json(200, router.block_ip(ip))
+                    return self._json(200, router.unblock_ip(ip, user=config["user"]))
+                try:
+                    duration = int(b.get("duration_minutes") or 0)
+                except (TypeError, ValueError):
+                    return self._json(400, {"error": "duration_minutes must be a number"})
+                if duration < 0 or duration > 7 * 24 * 60:
+                    return self._json(400, {"error": "duration_minutes must be 0 (permanent) to 10080 (7 days)"})
+                return self._json(200, router.block_ip(ip, user=config["user"],
+                                                       duration_minutes=duration))
 
             self._json(404, {"error": "not found"})
 

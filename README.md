@@ -18,7 +18,7 @@ dibuka, koneksi aktif, dan protokol yang dipakai, secara live.
 | MAC address, hostname | Ethernet, DHCP, reverse DNS | |
 | Log intercept real-time | Semua di atas | |
 
-Fitur lain: daftar semua aset di jaringan, **beri nama custom pada IP address** (tombol ✎ nama di daftar aset / tombol nama di detail — nama tampil menggantikan hostname, ikut pencarian, dan tersimpan permanen di `~/.netwatch/labels.json`), export CSV riwayat situs per perangkat,
+Fitur lain: daftar semua aset di jaringan, **beri nama custom pada IP address** (tombol ✎ nama di daftar aset / tombol nama di detail — nama tampil menggantikan hostname, ikut pencarian, dan tersimpan permanen di `~/.netwatch/labels.json`), **riwayat persisten SQLite** (`~/.netwatch/history.db`: agregat per jam per device + top domain, bertahan setelah restart, dengan grafik 24H/7D/30D dan Top Talkers 7 hari di dashboard), **alert Telegram/email** (device baru tak dikenal, bandwidth melewati threshold, device offline lama, domain judi/proxy-VPN; diatur di Settings → ALERTS & NOTIFICATIONS, kredensial di `~/.netwatch/alerts.json`), **block/unblock MikroTik yang tuntas** (unblock menghapus entry address-list, firewall rule drop `netwatch_blocked` dibuat otomatis, block sementara berdurasi via timeout native router, semua aksi tercatat di audit log), export CSV riwayat situs per perangkat,
 login operator (sesi tidak disimpan, kunci 5 menit setelah 5x gagal).
 
 ## Syarat penting: posisi komputer pemantau
@@ -136,7 +136,7 @@ Memantau trafik karyawan menyentuh data pribadi. Di Indonesia, UU No. 27/2022 te
 Pelindungan Data Pribadi berlaku. Pastikan ada **kebijakan tertulis penggunaan
 jaringan kantor** yang diketahui karyawan, pantau hanya perangkat/jaringan milik
 perusahaan, batasi akses dashboard ke admin yang berwenang, dan jangan simpan data lebih
-lama dari yang diperlukan (NETWATCH menyimpan data di memori saja; hilang saat restart).
+lama dari yang diperlukan (agregat histori di `~/.netwatch/history.db` hanya menyimpan statistik per jam per IP/domain — bukan isi paket — dan dapat dihapus kapan saja lewat PURGE di Settings; audit log block/unblock tetap disimpan).
 
 ## Struktur
 
@@ -146,7 +146,10 @@ netwatch/
   netwatch/config.py    # pengaturan tersimpan + deteksi interface
   netwatch/engine.py    # start/stop capture sesuai pengaturan
   netwatch/capture.py   # sniffing (scapy) + receiver TZSP MikroTik (UDP 37008): DNS, TLS SNI, HTTP, DHCP
-  netwatch/store.py     # statistik per perangkat (in-memory)
+  netwatch/store.py     # statistik per perangkat (in-memory) + delta untuk history persisten
+  netwatch/history.py   # SQLite (~/.netwatch/history.db): agregat per jam, top domain/talkers, alert & audit log
+  netwatch/alerts.py    # aturan alert (device baru, bandwidth, offline, domain terlarang) + notifikasi Telegram/email
+  netwatch/router.py    # MikroTik REST: block/unblock address-list (termasuk timeout) + firewall rule otomatis
   netwatch/demo.py      # generator trafik simulasi
   netwatch/window.py    # jendela desktop (pywebview / Edge app mode)
   NETWATCH.bat          # launcher Windows dari source

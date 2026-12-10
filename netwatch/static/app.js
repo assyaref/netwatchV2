@@ -74,7 +74,8 @@ function showLogin(setup = false) {
 /* ---------------- app state ---------------- */
 const ASSET_SORTS = ["ip-asc", "ip-desc", "bandwidth", "name", "last-seen"];
 const savedSort = (() => { try { return localStorage.getItem("netwatch-asset-sort"); } catch { return null; } })();
-const state = { target: null, devices: [], detail: null, lastEvent: 0, tab: "sites", timers: [], sort: ASSET_SORTS.includes(savedSort) ? savedSort : "ip-asc" };
+const state = { target: null, devices: [], detail: null, lastEvent: 0, tab: "sites", timers: [], sort: ASSET_SORTS.includes(savedSort) ? savedSort : "ip-asc",
+  chartRange: "live", chartData: null, chartLabel: "-120s", historyFetchedAt: 0, historyIp: null, blocked: [] };
 
 function showApp() {
   $("#login").classList.add("hidden");
@@ -91,6 +92,8 @@ function startPolling() {
   tick();
   state.timers.push(setInterval(tick, 2000));
   state.timers.push(setInterval(() => ($("#clock").textContent = new Date().toLocaleTimeString("en-GB")), 1000));
+  refreshTopTalkers();
+  state.timers.push(setInterval(refreshTopTalkers, 60000));
 }
 function stopPolling() { state.timers.forEach(clearInterval); state.timers = []; }
 
@@ -166,6 +169,8 @@ $("#target-form").addEventListener("submit", (e) => {
 
 function lockTarget(ip) {
   state.target = ip; state.detail = null; state.lastEvent = 0;
+  state.chartData = null; state.historyFetchedAt = 0; state.historyIp = null;
+  refreshBlocked();
   $("#target").value = ip; history.replaceState(null, "", "#" + ip);
   $("#feed").innerHTML = ""; $("#feed-scope").textContent = ip;
   typePrompt($("#cmd-prompt"), `Locking on ${ip}… acquiring traffic signature`);
@@ -203,7 +208,20 @@ function renderDetail() {
   $("#t-up").textContent = fmtBytes(d.bytes_up);
   $("#t-rate").textContent = `${fmtRate(d.rate_down)} / ${fmtRate(d.rate_up)}`;
   $("#t-sites").textContent = d.sites.length;
-  drawChart(d.series);
+  const blockedNow = state.blocked.find((b) => b.address === d.ip);
+  if (blockedNow) {
+    const tag = document.createElement("div");
+    tag.className = "blocked-tag";
+    tag.textContent = "⛔ BLOCKED" + (blockedNow.timeout ? ` · timeout ${blockedNow.timeout}` : "");
+    bar.appendChild(tag);
+  }
+  if (state.chartRange === "live") {
+    $("#chart-title").textContent = "BANDWIDTH · LAST 120s";
+    drawChart(d.series, "-120s");
+  } else {
+    drawChart(state.chartData || [], state.chartRange === "24h" ? "-24h" : state.chartRange === "7d" ? "-7d" : "-30d");
+    loadHistoryChart();
+  }
   renderTables();
 }
 
@@ -245,8 +263,51 @@ $("#export").addEventListener("click", () => {
   a.click(); URL.revokeObjectURL(a.href);
 });
 
+/* ---------------- history chart (24h / 7d / 30d, hourly aggregates) ---------------- */
+async function loadHistoryChart() {
+  if (!state.target || state.chartRange === "live") return;
+  const now = Date.now();
+  if (state.historyIp === state.target && state.chartData && now - state.historyFetchedAt < 60000) return;
+  const hours = { "24h": 24, "7d": 168, "30d": 720 }[state.chartRange];
+  if (!hours) return;
+  const ip = state.target;
+  try {
+    const r = await api(`/api/history/series?ip=${encodeURIComponent(ip)}&hours=${hours}`);
+    if (state.target !== ip) return;
+    state.chartData = r.points.map((p) => [p.ts, p.bytes_up, p.bytes_down]);
+    state.historyIp = ip; state.historyFetchedAt = Date.now();
+    const total = state.chartData.reduce((s, p) => s + p[1] + p[2], 0);
+    $("#chart-title").textContent = `BANDWIDTH · PER JAM (${state.chartRange.toUpperCase()})` + (total ? "" : " — belum ada data historis, perekaman berjalan");
+    drawChart(state.chartData, state.chartRange === "24h" ? "-24h" : state.chartRange === "7d" ? "-7d" : "-30d");
+  } catch (e) { /* history API unavailable: keep last chart */ }
+}
+document.querySelectorAll("[data-range]").forEach((b) => b.addEventListener("click", () => {
+  state.chartRange = b.dataset.range;
+  document.querySelectorAll("[data-range]").forEach((x) => x.classList.toggle("active", x === b));
+  state.chartData = null; state.historyFetchedAt = 0;
+  if (state.chartRange === "live" && state.detail) { $("#chart-title").textContent = "BANDWIDTH · LAST 120s"; drawChart(state.detail.series, "-120s"); }
+  else loadHistoryChart();
+}));
+
+/* ---------------- top talkers (7 days, from persistent history) ---------------- */
+async function refreshTopTalkers() {
+  const el = $("#top-talkers"); if (!el) return;
+  try {
+    const rows = await api("/api/history/top-talkers?days=7&limit=10");
+    el.innerHTML = rows.map((r, i) => `
+      <li data-ip="${esc(r.ip)}"><span class="tt-rank">${i + 1}</span><span class="tt-name">${esc(r.label || r.hostname || r.ip)}<small>${esc(r.ip)}</small></span><span class="tt-bytes">${fmtBytes(r.bytes_up + r.bytes_down)}</span></li>`).join("") ||
+      '<li class="muted" style="display:block">Belum ada data historis…</li>';
+  } catch (e) { /* keep previous list */ }
+}
+$("#top-talkers").addEventListener("click", (e) => {
+  const li = e.target.closest("li[data-ip]"); if (li) { $("#target").value = li.dataset.ip; lockTarget(li.dataset.ip); }
+});
+
 /* ---------------- chart ---------------- */
-function drawChart(series) {
+function drawChart(series, leftLabel) {
+  series = series || [];
+  state.chartData = series;
+  if (leftLabel) state.chartLabel = leftLabel;
   const c = $("#chart"), dpr = window.devicePixelRatio || 1;
   const w = c.clientWidth, h = c.clientHeight;
   if (!w) return;
@@ -262,7 +323,8 @@ function drawChart(series) {
     g.beginPath(); g.moveTo(padL, y); g.lineTo(padL + pw, y); g.stroke();
     g.fillText(fmtRate((max * i) / 4), 4, y + 3);
   }
-  g.fillText("-120s", padL, h - 4); g.fillText("now", padL + pw - 20, h - 4);
+  g.fillText(state.chartLabel || "-120s", padL, h - 4); g.fillText("now", padL + pw - 20, h - 4);
+  if (series.length < 2) return;
   const line = (idx, color, fill) => {
     g.beginPath();
     series.forEach((s, i) => { const x = padL + (pw * i) / (series.length - 1); const y = 8 + ph - (ph * s[idx]) / max; i ? g.lineTo(x, y) : g.moveTo(x, y); });
@@ -272,7 +334,7 @@ function drawChart(series) {
   line(2, css.getPropertyValue("--accent"), "rgba(52,211,153,.12)");
   line(1, css.getPropertyValue("--up"), null);
 }
-window.addEventListener("resize", () => state.detail && drawChart(state.detail.series));
+window.addEventListener("resize", () => state.chartData && drawChart(state.chartData, state.chartLabel));
 
 /* ---------------- feed ---------------- */
 async function refreshFeed() {
@@ -303,6 +365,7 @@ async function openSettings() {
   if (c.error) typePrompt($("#capture-prompt"), c.error, "err");
   else if (c.hint) typePrompt($("#capture-prompt"), c.hint, "err");
   loadIfaces();
+  loadAlertSettings();
 }
 $("#open-settings").addEventListener("click", openSettings);
 $("#alert-settings").addEventListener("click", openSettings);
@@ -421,5 +484,92 @@ async function renameIp(ip, current) {
   if (state.target === ip) refreshDetail(true);
 }
 async function renameTarget() { renameIp(state.target, state.detail ? state.detail.label : ""); }
-async function blockTarget(){await api('/api/block',{method:'POST',body:JSON.stringify({ip:state.target})}); alert('blocked');}
-async function unblockTarget(){await api('/api/block',{method:'POST',body:JSON.stringify({ip:state.target,unblock:true})}); alert('unblocked');}
+async function refreshBlocked() {
+  try {
+    const r = await api("/api/blocked");
+    state.blocked = r.blocked || [];
+  } catch (e) { state.blocked = []; }
+  if (state.detail) renderDetail();
+}
+async function blockTarget() {
+  const ip = state.target; if (!ip) return;
+  if (!confirm(`Block IP ${ip} di MikroTik?`)) return;
+  const raw = prompt("Block duration in minutes (0 = permanent, 60 = 1 hour):", "60");
+  if (raw === null) return;
+  const mins = parseInt(raw, 10);
+  if (isNaN(mins) || mins < 0 || mins > 10080) { alert("Durasi tidak valid (0–10080 menit)"); return; }
+  try {
+    const r = await api("/api/block", { method: "POST", body: JSON.stringify({ ip, duration_minutes: mins }) });
+    alert(r.ok ? (mins ? `Blocked for ${mins} minute(s)` : "Blocked permanently") : "Block failed: " + (r.error || "unknown error"));
+  } catch (err) { alert("Block failed: " + err.message); }
+  refreshBlocked(); refreshDetail(true);
+}
+async function unblockTarget() {
+  const ip = state.target; if (!ip) return;
+  if (!confirm(`Unblock IP ${ip} di MikroTik?`)) return;
+  try {
+    const r = await api("/api/block", { method: "POST", body: JSON.stringify({ ip, unblock: true }) });
+    alert(r.ok ? "Unblocked" : "Unblock failed: " + (r.error || "unknown error"));
+  } catch (err) { alert("Unblock failed: " + err.message); }
+  refreshBlocked(); refreshDetail(true);
+}
+
+/* ---------------- alerts settings + audit log ---------------- */
+function fmtTs(ts) { return ts ? fmtDate(ts) : "—"; }
+async function loadAlertSettings() {
+  try {
+    const c = await api("/api/alerts/config");
+    $("#al-enabled").checked = !!c.enabled;
+    $("#al-tg-chat").value = c.telegram_chat_id || "";
+    $("#al-tg-token").value = "";
+    $("#al-tg-token").placeholder = c.telegram_token_set ? "•••••• (tersimpan, isi untuk mengganti)" : "(belum diatur)";
+    $("#al-smtp-host").value = c.smtp_host || "";
+    $("#al-smtp-port").value = c.smtp_port || 587;
+    $("#al-smtp-user").value = c.smtp_user || "";
+    $("#al-smtp-pass").value = "";
+    $("#al-smtp-pass").placeholder = c.smtp_password_set ? "•••••• (tersimpan, isi untuk mengganti)" : "(belum diatur)";
+    $("#al-smtp-from").value = c.smtp_from || "";
+    $("#al-smtp-to").value = c.smtp_to || "";
+    $("#al-smtp-ssl").checked = !!c.smtp_ssl;
+    $("#al-bw").value = ((c.bandwidth_threshold_bps || 0) / 1e6).toFixed(1);
+    $("#al-offline").value = c.offline_minutes || 30;
+  } catch (e) { /* settings unavailable */ }
+  try {
+    const alertsRows = await api("/api/alerts?limit=20");
+    $("#alerts-list").innerHTML = alertsRows.map((a) => `<li><span class="al-kind">${esc(a.kind)}</span> <b>${esc(a.ip || "-")}</b> ${esc(a.detail)} <small>${fmtTs(a.ts)}${a.channels ? " · via " + esc(a.channels) : " · (log saja)"}</small></li>`).join("") || '<li class="muted">Belum ada alert.</li>';
+  } catch (e) { $("#alerts-list").innerHTML = '<li class="muted">Tidak tersedia.</li>'; }
+  try {
+    const auditRows = await api("/api/audit?limit=20");
+    $("#audit-list").innerHTML = auditRows.map((a) => `<li><span class="al-kind">${esc(a.action)}</span> <b>${esc(a.ip || "-")}</b> ${esc(a.detail)} <small>${fmtTs(a.ts)} · oleh ${esc(a.user || "-")} · ${esc(a.result)}</small></li>`).join("") || '<li class="muted">Belum ada aksi block/unblock.</li>';
+  } catch (e) { $("#audit-list").innerHTML = '<li class="muted">Tidak tersedia.</li>'; }
+}
+$("#alert-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const body = {
+    enabled: $("#al-enabled").checked,
+    telegram_token: $("#al-tg-token").value.trim(),
+    telegram_chat_id: $("#al-tg-chat").value.trim(),
+    smtp_host: $("#al-smtp-host").value.trim(),
+    smtp_port: parseInt($("#al-smtp-port").value || "587", 10),
+    smtp_user: $("#al-smtp-user").value.trim(),
+    smtp_password: $("#al-smtp-pass").value,
+    smtp_from: $("#al-smtp-from").value.trim(),
+    smtp_to: $("#al-smtp-to").value.trim(),
+    smtp_ssl: $("#al-smtp-ssl").checked,
+    bandwidth_mbps: parseFloat($("#al-bw").value || "0"),
+    offline_minutes: parseInt($("#al-offline").value || "30", 10),
+  };
+  try {
+    await api("/api/alerts/config", { method: "POST", body: JSON.stringify(body) });
+    typePrompt($("#al-prompt"), "Alert settings saved", "ok");
+    loadAlertSettings();
+  } catch (err) { typePrompt($("#al-prompt"), err.message, "err"); }
+});
+$("#al-test").addEventListener("click", async () => {
+  typePrompt($("#al-prompt"), "Sending test alert…");
+  try {
+    const r = await api("/api/alerts/test", { method: "POST", body: "{}" });
+    const parts = Object.entries(r.results || {}).map(([k, v]) => `${k}: ${v[0] ? "OK" : "GAGAL (" + (v[1] || "") + ")"}`).join(" · ");
+    typePrompt($("#al-prompt"), parts || "no channel configured", r.ok ? "ok" : "err");
+  } catch (err) { typePrompt($("#al-prompt"), err.message, "err"); }
+});

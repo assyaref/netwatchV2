@@ -93,6 +93,8 @@
           <option value="last-seen">Terakhir aktif</option>
         </select>
         <ul id="asset-list"></ul>
+        <div class="panel-title">TOP TALKERS · 7 HARI</div>
+        <ul id="top-talkers" class="top-talkers"><li class="muted" style="display:block">Belum ada data historis…</li></ul>
       </aside>
 
       <section class="main-col">
@@ -124,7 +126,13 @@
           </div>
 
           <div class="panel chart-panel">
-            <div class="panel-title">BANDWIDTH · LAST 120s
+            <div class="panel-title"><span id="chart-title">BANDWIDTH · LAST 120s</span>
+              <span class="chart-ranges">
+                <button type="button" data-range="live" class="active">120s</button>
+                <button type="button" data-range="24h">24H</button>
+                <button type="button" data-range="7d">7D</button>
+                <button type="button" data-range="30d">30D</button>
+              </span>
               <span class="legend"><i class="lg-down"></i>DOWN <i class="lg-up"></i>UP</span>
             </div>
             <canvas id="chart" height="180"></canvas>
@@ -215,9 +223,49 @@
         <p class="prompt" id="cred-prompt"></p>
       </form>
 
+      <form id="alert-form" class="settings-section" autocomplete="off">
+        <h2>ALERTS &amp; NOTIFICATIONS</h2>
+        <label><input type="checkbox" id="al-enabled" style="width:auto" /> Alerts enabled</label>
+        <p class="hint">Alert selalu dicatat di log meski channel kosong. Isi Telegram dan/atau email di bawah untuk menerima notifikasi. Token/password tersimpan di <code>~/.netwatch/alerts.json</code> hanya di PC ini (kosongkan field secret = tidak berubah).</p>
+        <label for="al-tg-token">TELEGRAM BOT TOKEN</label>
+        <input id="al-tg-token" type="password" placeholder="(belum diatur)" />
+        <label for="al-tg-chat">TELEGRAM CHAT ID</label>
+        <input id="al-tg-chat" placeholder="mis. 123456789" />
+        <label for="al-smtp-host">SMTP HOST</label>
+        <input id="al-smtp-host" placeholder="smtp.gmail.com" />
+        <label for="al-smtp-port">SMTP PORT</label>
+        <input id="al-smtp-port" type="number" min="1" max="65535" />
+        <label for="al-smtp-user">SMTP USER</label>
+        <input id="al-smtp-user" />
+        <label for="al-smtp-pass">SMTP PASSWORD / APP PASSWORD</label>
+        <input id="al-smtp-pass" type="password" placeholder="(belum diatur)" />
+        <label for="al-smtp-from">EMAIL FROM</label>
+        <input id="al-smtp-from" />
+        <label for="al-smtp-to">EMAIL TO</label>
+        <input id="al-smtp-to" placeholder="it@kantor.local" />
+        <label><input type="checkbox" id="al-smtp-ssl" style="width:auto" /> SMTP over SSL (port 465)</label>
+        <label for="al-bw">BANDWIDTH THRESHOLD (Mbps, gabungan ↑+↓)</label>
+        <input id="al-bw" type="number" min="0" step="0.1" />
+        <label for="al-offline">OFFLINE ALERT AFTER (menit)</label>
+        <input id="al-offline" type="number" min="1" max="1440" />
+        <div class="cmd-row">
+          <button type="submit" class="wide">SAVE ALERT SETTINGS</button>
+          <button type="button" class="wide" id="al-test">SEND TEST ALERT</button>
+        </div>
+        <p class="prompt" id="al-prompt"></p>
+        <h3>RECENT ALERTS</h3>
+        <ul id="alerts-list" class="log-list"><li class="muted">…</li></ul>
+      </form>
+
+      <div class="settings-section">
+        <h2>ROUTER BLOCK AUDIT LOG</h2>
+        <p class="hint">Semua aksi block/unblock MikroTik beserta operator dan hasilnya. Log ini tidak ikut terhapus saat purge data.</p>
+        <ul id="audit-list" class="log-list"><li class="muted">…</li></ul>
+      </div>
+
       <div class="settings-section">
         <h2>DATA</h2>
-        <p class="hint">Collected traffic is kept in memory only and is erased when NETWATCH closes.</p>
+        <p class="hint">Live traffic tersimpan di memori; agregat per jam, top domain, alert, dan audit log tersimpan persisten di <code>~/.netwatch/history.db</code> dan bertahan setelah restart. Purge menghapus data live dan riwayat historis, tetapi audit log block/unblock tetap disimpan.</p>
         <button type="button" class="wide danger" id="purge">PURGE ALL COLLECTED DATA</button>
         <p class="prompt" id="purge-prompt"></p>
       </div>
