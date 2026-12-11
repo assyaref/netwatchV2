@@ -21,18 +21,25 @@ class FakeRest:
         self.ping_map = ping_map or {}
         self.fail_paths = set(fail_paths)
         self.fail_delete = fail_delete
+        self.filter_rules = []
 
     def __call__(self, method, path, body=None, query=None):
         self.calls.append((method, path, body, query))
         if path in self.fail_paths:
             raise router.RouterError("router HTTP 400: Bad Request detail-contoh")
         if path == "ip/firewall/filter":
-            if self.rules_exist:
-                chain = (query or {}).get("chain", "forward")
-                return [{"chain": chain, "action": "drop",
-                         "address-list": "netwatch_blocked", ".id": "*1"}]
-            return []
+            chain = (query or {}).get("chain", "forward")
+            base = [{"chain": chain, "action": "drop",
+                     "src-address-list": "netwatch_blocked", ".id": "*1"}] if self.rules_exist else []
+            return base + [r for r in self.filter_rules if r.get("chain") == chain]
         if path == "ip/firewall/filter/add":
+            rule = dict(body or {})
+            rule[".id"] = f"*9{len(self.filter_rules)}"
+            self.filter_rules.append(rule)
+            return {}
+        if path.startswith("ip/firewall/filter/") and method == "DELETE":
+            rid = path.rsplit("/", 1)[-1]
+            self.filter_rules = [r for r in self.filter_rules if r.get(".id") != rid]
             return {}
         if path == "ip/firewall/address-list":
             return self.entries
@@ -104,8 +111,27 @@ class TestRouterBlock(unittest.TestCase):
         self.assertEqual(len(adds), 2)  # forward + input
         self.assertEqual({c[2]["chain"] for c in adds}, {"forward", "input"})
         for c in adds:
-            self.assertEqual(c[2]["address-list"], "netwatch_blocked")
+            self.assertEqual(c[2]["src-address-list"], "netwatch_blocked")
+            self.assertNotIn("address-list", c[2])  # plain address-list is NOT a matcher
             self.assertEqual(c[2]["action"], "drop")
+
+    def test_broken_blanket_drop_rules_are_replaced_with_scoped_ones(self):
+        fake = FakeRest(rules_exist=False)
+        fake.filter_rules = [
+            {"chain": "forward", "action": "drop", ".id": "*B1",
+             "comment": "NETWATCH blocked devices (forward)"},
+            {"chain": "input", "action": "drop", ".id": "*B2",
+             "comment": "NETWATCH blocked devices (input)"},
+        ]
+        result, _ = self.run_block(fake, "192.168.65.18", user="admin")
+        self.assertTrue(result["ok"], result)
+        # blanket rules deleted, scoped replacements created and verified
+        deletes = [c for c in fake.calls if c[0] == "DELETE" and c[1].startswith("ip/firewall/filter/")]
+        self.assertEqual(len(deletes), 2)
+        self.assertEqual(len(fake.filter_rules), 2)
+        for r in fake.filter_rules:
+            self.assertEqual(r.get("src-address-list"), "netwatch_blocked")
+            self.assertNotIn("address-list", r)
 
     def test_already_blocked_is_ok(self):
         fake = FakeRest(add_error="400: already have such entry")

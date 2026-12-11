@@ -124,18 +124,54 @@ def list_blocked() -> list[dict]:
 
 
 def ensure_firewall_rules() -> list[str]:
-    """Guarantee drop rules referencing BLOCKED_LIST exist (forward + input)."""
+    """Guarantee scoped drop rules referencing BLOCKED_LIST exist (forward + input).
+
+    The matcher MUST be spelled ``src-address-list``: plain ``address-list``
+    is not a filter matcher (it is the target-list parameter of
+    add-*-to-address-list actions), so a drop rule created with it matches
+    ALL traffic — blocking one IP then downs the whole router's internet.
+    Any such broken blanket rule from older builds (our comment, action=drop,
+    no src-address-list) is deleted first, the scoped rule is created with
+    src-address-list, and its existence is re-verified before returning.
+    """
     ensured = []
     for chain in ("forward", "input"):
         rules = _rest("GET", "ip/firewall/filter", query={"chain": chain})
-        found = isinstance(rules, list) and any(
-            r.get("address-list") == BLOCKED_LIST and r.get("action") == "drop"
-            for r in rules)
+        rules = rules if isinstance(rules, list) else []
+        # Remove broken blanket-drop rules created by older builds.
+        for r in rules:
+            if r.get("action") == "drop" \
+                    and str(r.get("comment") or "").startswith(RULE_COMMENT) \
+                    and not r.get("src-address-list"):
+                rid = str(r.get(".id") or "")
+                if rid:
+                    try:
+                        _rest("DELETE", f"ip/firewall/filter/{urllib.parse.quote(rid, safe='*')}")
+                    except RouterError:
+                        pass
+        def scoped(rule_list):
+            return [r for r in rule_list
+                    if r.get("src-address-list") == BLOCKED_LIST and r.get("action") == "drop"]
+        found = scoped(rules)
+        # A scoped rule left disabled by hand must be re-enabled, not duplicated.
+        for r in found:
+            if str(r.get("disabled", "")).lower() == "true" and r.get(".id"):
+                try:
+                    _rest("PATCH", f"ip/firewall/filter/{urllib.parse.quote(str(r['.id']), safe='*')}",
+                          {"disabled": "false"})
+                except RouterError:
+                    pass
         if not found:
             _rest("POST", "ip/firewall/filter/add",
-                  {"chain": chain, "action": "drop", "address-list": BLOCKED_LIST,
+                  {"chain": chain, "action": "drop", "src-address-list": BLOCKED_LIST,
                    "comment": f"{RULE_COMMENT} ({chain})"})
             ensured.append(chain)
+        # Verify a scoped rule actually exists now; never proceed on faith.
+        check = _rest("GET", "ip/firewall/filter", query={"chain": chain})
+        check = check if isinstance(check, list) else []
+        if not scoped(check):
+            raise RouterError(
+                f"firewall rule {chain} dengan src-address-list={BLOCKED_LIST} tidak terverifikasi di router")
     return ensured
 
 
