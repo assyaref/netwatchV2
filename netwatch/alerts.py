@@ -324,6 +324,135 @@ def send_test(channel: str = "all", overrides: dict | None = None) -> dict:
     return {"ok": any(v[0] for v in results.values()), "channel": channel, "results": results}
 
 
+# ---- ISP outage tracker -----------------------------------------------------
+# Pure state machine fed with router.isp_status() snapshots: emits events on
+# health transitions (down/up/degraded/recovered) and active-path changes so
+# the monitor can persist them to the ISP log and notify. First observation
+# only establishes the baseline (except an already-down/degraded ISP, which
+# is logged immediately so an ongoing outage is on record).
+
+def _fmt_duration(sec: float) -> str:
+    sec = int(max(0, sec))
+    d, rem = divmod(sec, 86400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    parts = []
+    if d:
+        parts.append(f"{d}d")
+    if h:
+        parts.append(f"{h}j")
+    if m:
+        parts.append(f"{m}m")
+    if s or not parts:
+        parts.append(f"{s}s")
+    return " ".join(parts)
+
+
+def _isp_health(i: dict) -> str:
+    if i.get("health"):
+        return str(i["health"])
+    running = i.get("running", True)
+    if i.get("disabled") or not running:
+        return "down"
+    if i.get("default_active"):
+        ping = i.get("ping") or {}
+        avg, loss = ping.get("avg_ms"), ping.get("loss_pct")
+        if avg is None or avg >= 100 or (loss is not None and loss >= 20):
+            return "degraded"
+        return "active"
+    return "standby"
+
+
+def _isp_cause(i: dict) -> str:
+    if i.get("disabled"):
+        return "Interface dinonaktifkan (disabled)"
+    if not i.get("running", True):
+        return "Link/interface tidak running — kabel, optik, atau modem/ISP mati"
+    ping = i.get("ping") or {}
+    if ping.get("error"):
+        return f"Gateway tidak dapat di-ping: {ping['error']}"
+    loss, avg = ping.get("loss_pct"), ping.get("avg_ms")
+    if loss is not None and loss >= 100:
+        return "Gateway tidak menjawab ping — modem/ISP putus"
+    if (loss is not None and loss >= 20) or (avg is not None and avg >= 100):
+        return "Kualitas jalur degradasi (latency/loss tinggi)"
+    return "Normal"
+
+
+class IspEventTracker:
+    def __init__(self):
+        self._health: dict[str, str] = {}
+        self._down_since: dict[str, float] = {}
+        self._active: tuple | None = None
+
+    def observe(self, status: dict, now: float) -> list[dict]:
+        if not status or not status.get("ok"):
+            return []
+        events: list[dict] = []
+        isps = status.get("isps") or []
+        for i in isps:
+            name = i.get("name") or "-"
+            health = _isp_health(i)
+            ping = i.get("ping") or {}
+            prev = self._health.get(name)
+            cause = _isp_cause(i)
+            base = {"interface": name, "gateway": i.get("gateway") or "",
+                    "cause": cause, "latency_ms": ping.get("avg_ms"),
+                    "loss_pct": ping.get("loss_pct")}
+            if prev != health:
+                if health == "down":
+                    self._down_since[name] = now
+                    events.append({**base, "kind": "isp_down",
+                                   "title": "[NETWATCH] ISP DOWN",
+                                   "detail": f"{name} down — {cause}",
+                                   "summary": f"ISP {name} terdeteksi down. {cause}.",
+                                   "fields": [("Interface", name), ("Gateway", i.get("gateway") or "-"),
+                                              ("Penyebab terdeteksi", cause)]})
+                elif prev == "down" and health in ("active", "standby", "degraded"):
+                    since = self._down_since.pop(name, now)
+                    events.append({**base, "kind": "isp_up",
+                                   "title": "[NETWATCH] ISP pulih kembali",
+                                   "detail": f"{name} up after {_fmt_duration(now - since)}",
+                                   "summary": f"ISP {name} pulih setelah {_fmt_duration(now - since)}.",
+                                   "fields": [("Interface", name), ("Gateway", i.get("gateway") or "-"),
+                                              ("Downtime terdeteksi", _fmt_duration(now - since)),
+                                              ("Status sekarang", health)]})
+                if health == "degraded":
+                    events.append({**base, "kind": "isp_degraded",
+                                   "title": "[NETWATCH] ISP terdegradasi",
+                                   "detail": f"{name} degraded lat={ping.get('avg_ms')}ms loss={ping.get('loss_pct')}%",
+                                   "summary": f"ISP {name} terdegradasi (latency/loss tinggi).",
+                                   "fields": [("Interface", name), ("Gateway", i.get("gateway") or "-"),
+                                              ("Penyebab terdeteksi", cause),
+                                              ("Latency", f"{ping.get('avg_ms')} ms"),
+                                              ("Packet loss", f"{ping.get('loss_pct')}%")]})
+                elif prev == "degraded" and health in ("active", "standby"):
+                    events.append({**base, "kind": "isp_recovered",
+                                   "title": "[NETWATCH] ISP pulih dari degradasi",
+                                   "detail": f"{name} recovered from degraded",
+                                   "summary": f"Kualitas ISP {name} kembali normal.",
+                                   "fields": [("Interface", name), ("Gateway", i.get("gateway") or "-"),
+                                              ("Status sekarang", health)]})
+            self._health[name] = health
+
+        active = tuple(sorted(i.get("name") for i in isps if i.get("default_active")))
+        if active:
+            if self._active is not None and active != self._active:
+                prev_txt = " + ".join(self._active)
+                cur_txt = " + ".join(active)
+                gw = next((i.get("gateway") or "" for i in isps if i.get("default_active")), "")
+                events.append({"kind": "isp_failover", "interface": cur_txt, "gateway": gw,
+                               "cause": "Default route berpindah",
+                               "detail": f"failover {prev_txt} -> {cur_txt}",
+                               "latency_ms": None, "loss_pct": None,
+                               "title": "[NETWATCH] Jalur ISP berpindah (failover)",
+                               "summary": f"Koneksi internet kini lewat {cur_txt} (sebelumnya {prev_txt}).",
+                               "fields": [("ISP aktif sekarang", cur_txt), ("Sebelumnya", prev_txt),
+                                          ("Gateway aktif", gw or "-")]})
+            self._active = active
+        return events
+
+
 # ---- monitor ---------------------------------------------------------------
 
 class AlertsMonitor:
@@ -347,6 +476,9 @@ class AlertsMonitor:
         self._offline_alerted: set[str] = set()
         self._domain_alerted: set[tuple] = set()
         self._isp_active: tuple | None = None
+        self._isp_tracker = IspEventTracker()
+        self._isp_was_ok = False
+        self._router_down_logged = False
         self._last_inventory_poll = 0.0
 
     # -- helpers ---------------------------------------------------------
@@ -375,30 +507,44 @@ class AlertsMonitor:
         devices = self.store.list_devices()
         names = {d["ip"]: d for d in devices}
 
-        # ISP failover: the set of interfaces carrying an active default
-        # route changed since the previous poll (isp_status is cached in
-        # router.py, so this costs one REST round per cache window)
+        # ISP outage log + failover alerts: feed the cached isp_status into
+        # the transition tracker; every transition is persisted to the ISP
+        # event log and notified like other alerts.
         try:
             isp = _router.isp_status()
         except Exception:
             isp = {}
         if isp.get("ok"):
-            active_isps = [i for i in isp.get("isps", []) if i.get("default_active")]
-            active = tuple(sorted(i["name"] for i in active_isps))
-            if active:
-                if self._isp_active is not None and active != self._isp_active:
-                    prev = " + ".join(self._isp_active)
-                    cur = " + ".join(active)
-                    gw = active_isps[0].get("gateway", "")
-                    self._trigger(
-                        cfg, "isp_failover", gw,
-                        "[NETWATCH] Jalur ISP berpindah (failover)",
-                        f"Jalur default route berpindah dari {prev} ke {cur}.",
-                        f"failover {prev} -> {cur}",
-                        fields=[("ISP aktif sekarang", cur), ("Sebelumnya", prev),
-                                ("Gateway aktif", gw or "-")],
-                        summary=f"Koneksi internet kini lewat {cur} (sebelumnya {prev}).")
-                self._isp_active = active
+            if self._router_down_logged:
+                self._router_down_logged = False
+                rec = {"kind": "router_recovered", "interface": "", "gateway": "",
+                       "cause": "Router dapat dihubungi kembali via REST",
+                       "detail": "router reachable again", "latency_ms": None, "loss_pct": None,
+                       "title": "[NETWATCH] Router MikroTik pulih kembali",
+                       "summary": "Koneksi REST ke MikroTik pulih kembali.",
+                       "fields": [("Status", "Router terjangkau kembali")]}
+                self.db.log_isp_event(rec["kind"], rec["interface"], rec["gateway"],
+                                      rec["cause"], rec["detail"])
+                self._trigger(cfg, rec["kind"], "", rec["title"], rec["summary"], rec["detail"],
+                              fields=rec["fields"], summary=rec["summary"])
+            self._isp_was_ok = True
+            for ev in self._isp_tracker.observe(isp, now):
+                self.db.log_isp_event(ev["kind"], ev.get("interface", ""), ev.get("gateway", ""),
+                                      ev.get("cause", ""), ev.get("detail", ""),
+                                      ev.get("latency_ms"), ev.get("loss_pct"))
+                self._trigger(cfg, ev["kind"], ev.get("gateway") or ev.get("interface", ""),
+                              ev.get("title", "[NETWATCH] Event ISP"),
+                              ev.get("summary", ""), ev.get("detail", ""),
+                              fields=ev.get("fields"), summary=ev.get("summary"))
+            self._isp_active = tuple(sorted(i["name"] for i in isp.get("isps", []) if i.get("default_active")))
+        elif self._isp_was_ok and not self._router_down_logged:
+            self._router_down_logged = True
+            detail = "router unreachable via REST (www mati / jaringan putus)"
+            self.db.log_isp_event("router_unreachable", "", "", "Router tidak terjangkau via REST", detail)
+            self._trigger(cfg, "router_unreachable", "",
+                          "[NETWATCH] Router MikroTik tidak terjangkau", detail, detail,
+                          fields=[("Penyebab terdeteksi", "Koneksi REST ke router gagal (www nonaktif atau jaringan putus)")],
+                          summary="Router MikroTik tidak dapat dihubungi via REST.")
 
         # Router inventory (DHCP/ARP/Wi-Fi) every ~2 minutes, independent of
         # alert enablement: it enriches device intelligence in the dashboard.

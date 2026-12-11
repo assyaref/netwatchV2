@@ -63,6 +63,46 @@ class TestHistoryDB(unittest.TestCase):
         self.assertIsNone(self.db.recent_alert_ts("forbidden", "192.168.65.18", "gambling:lain.com"))
 
 
+class TestIspEvents(unittest.TestCase):
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.db = HistoryDB(os.path.join(self._tmpdir.name, "history.db"))
+        self.t0 = 1_700_000_000.0
+
+    def tearDown(self):
+        self.db.close()
+        self._tmpdir.cleanup()
+
+    def test_log_list_and_summary(self):
+        t = self.t0
+        self.db.log_isp_event("isp_down", "ether1-WAN", "103.131.245.33",
+                              "Gateway tidak menjawab ping", "ether1-WAN down", ts=t)
+        self.db.log_isp_event("isp_failover", "ether2-INDIHOME", "192.168.100.1",
+                              "Default route berpindah", "failover ether1-WAN -> ether2-INDIHOME", ts=t + 60)
+        self.db.log_isp_event("isp_up", "ether1-WAN", "103.131.245.33",
+                              "Normal", "ether1-WAN up after 30m0s", ts=t + 1800)
+        events = self.db.list_isp_events(limit=10, days=7, now=t + 3600)
+        self.assertEqual([e["kind"] for e in events], ["isp_up", "isp_failover", "isp_down"])
+        summary = self.db.isp_summary(days=7, now=t + 3600)
+        self.assertEqual(summary["failovers"], 1)
+        st = summary["interfaces"]["ether1-WAN"]
+        self.assertEqual(st["downtime_seconds"], 1800)
+        self.assertEqual(st["down_count"], 1)
+        self.assertFalse(st["currently_down"])
+
+    def test_currently_down_adds_open_interval(self):
+        self.db.log_isp_event("isp_down", "ether2-INDIHOME", "192.168.100.1", "cause", "down", ts=self.t0)
+        summary = self.db.isp_summary(days=7, now=self.t0 + 600)
+        st = summary["interfaces"]["ether2-INDIHOME"]
+        self.assertTrue(st["currently_down"])
+        self.assertEqual(st["downtime_seconds"], 600)
+
+    def test_purge_clears_isp_events(self):
+        self.db.log_isp_event("isp_down", "ether1-WAN", "", "cause", "detail", ts=self.t0)
+        self.db.purge()
+        self.assertEqual(self.db.list_isp_events(now=self.t0 + 10), [])
+
+
 class TestStoreDeltas(unittest.TestCase):
     def test_drain_deltas_feed_recorder(self):
         tmpdir = tempfile.TemporaryDirectory()

@@ -248,6 +248,19 @@ button.link { background: none; border: none; padding: 0 0 0 10px; font-size: 11
 .isp-meta dd { margin: 2px 0 0; color: var(--text-hi); font-size: 13px; word-break: break-all; }
 .isp-route-badge { display: inline-block; background: #1D4ED8; color: #fff; font-size: 10px; font-weight: 700; border-radius: 999px; padding: 2px 9px; }
 .isp-route-badge.route-lan { background: #334155; }
+.isp-log-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 4px 12px 8px; font-size: 11px; letter-spacing: .14em; color: var(--dim); }
+.isp-log { list-style: none; margin: 0; padding: 0 12px 12px; max-height: 190px; overflow: auto; }
+.isp-log-item { display: flex; gap: 9px; align-items: flex-start; padding: 7px 0; border-top: 1px solid var(--line); font-size: 12px; }
+.isp-log-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); flex: none; margin-top: 4px; }
+.isp-log-item.log-down .isp-log-dot { background: var(--danger); }
+.isp-log-item.log-degraded .isp-log-dot { background: var(--gold); }
+.isp-log-item.log-up .isp-log-dot { background: var(--up); }
+.isp-log-item.log-failover .isp-log-dot { background: var(--accent-2); }
+.isp-log-body { flex: 1; min-width: 0; }
+.isp-log-title { font-weight: 700; color: var(--text-hi); font-size: 11px; letter-spacing: .08em; }
+.isp-log-title span { color: var(--dim); font-weight: 400; }
+.isp-log-detail { color: var(--dim); font-size: 11px; margin-top: 2px; word-break: break-word; }
+.isp-log-item time { color: var(--dim); font-size: 10px; white-space: nowrap; }
 /* ---------------- toasts ---------------- */
 #toasts { position: fixed; top: 14px; right: 14px; z-index: 60; display: flex; flex-direction: column; gap: 10px; width: min(360px, calc(100vw - 28px)); pointer-events: none; }
 .toast { pointer-events: auto; position: relative; display: flex; gap: 10px; align-items: flex-start; background: rgba(9, 21, 37, .97); border: 1px solid var(--line-hi); border-left: 4px solid var(--accent-2); border-radius: 8px; padding: 11px 12px 14px; box-shadow: 0 10px 30px rgba(0, 0, 0, .55); overflow: hidden; animation: toast-in .25s ease-out; font-family: inherit; }

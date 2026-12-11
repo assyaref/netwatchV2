@@ -237,6 +237,10 @@ def make_handler(store: Store, auth: Auth, engine: Engine, config: Config):
                 return self._json(200, alerts.config_view())
             if url.path == "/api/isp":
                 return self._json(200, router.isp_status(force=q.get("force") in ("1", "true", "yes")))
+            if url.path == "/api/isp/events":
+                days = _int_arg(q, "days", 7, 1, 30)
+                return self._json(200, {"events": hist_db.list_isp_events(_int_arg(q, "limit", 100, 1, 500), days),
+                                        "summary": hist_db.isp_summary(days)})
             if url.path == "/api/blocked":
                 try:
                     return self._json(200, {"ok": True, "blocked": router.list_blocked()})

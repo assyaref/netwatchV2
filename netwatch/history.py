@@ -47,6 +47,11 @@ CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL,
     user TEXT NOT NULL DEFAULT '', action TEXT NOT NULL, ip TEXT NOT NULL DEFAULT '',
     detail TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS isp_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL,
+    kind TEXT NOT NULL, interface TEXT NOT NULL DEFAULT '', gateway TEXT NOT NULL DEFAULT '',
+    cause TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '',
+    latency_ms REAL, loss_pct REAL);
 CREATE INDEX IF NOT EXISTS idx_traffic_hour ON traffic_hourly(hour_ts);
 CREATE INDEX IF NOT EXISTS idx_domain_ip_hour ON domain_hourly(ip, hour_ts);
 """
@@ -177,9 +182,62 @@ class HistoryDB:
     def purge(self) -> None:
         """Erase traffic/domain/seen/alert/history info. The audit log is kept."""
         with self.lock:
-            for tbl in ("traffic_hourly", "domain_hourly", "seen_devices", "alerts", "device_info"):
+            for tbl in ("traffic_hourly", "domain_hourly", "seen_devices", "alerts", "device_info", "isp_events"):
                 self.conn.execute(f"DELETE FROM {tbl}")
             self.conn.commit()
+
+    # ---- ISP / internet outage log ---------------------------------------
+    def log_isp_event(self, kind: str, interface: str = "", gateway: str = "",
+                      cause: str = "", detail: str = "",
+                      latency_ms=None, loss_pct=None, ts: float | None = None) -> int:
+        with self.lock:
+            cur = self.conn.execute(
+                "INSERT INTO isp_events (ts, kind, interface, gateway, cause, detail, latency_ms, loss_pct) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (time.time() if ts is None else ts, kind, interface or "", gateway or "",
+                 cause or "", detail or "", latency_ms, loss_pct))
+            self.conn.commit()
+            return int(cur.lastrowid)
+
+    def list_isp_events(self, limit: int = 100, days: int = 7, now: float | None = None) -> list[dict]:
+        since = (time.time() if now is None else now) - max(1, int(days or 7)) * 86400
+        with self.lock:
+            cur = self.conn.execute(
+                "SELECT * FROM isp_events WHERE ts >= ? ORDER BY id DESC LIMIT ?",
+                (since, int(limit)))
+            return [dict(r) for r in cur.fetchall()]
+
+    def isp_summary(self, days: int = 7, now: float | None = None) -> dict:
+        """Downtime totals per interface + failover count over the window."""
+        now = time.time() if now is None else now
+        days = max(1, min(30, int(days or 7)))
+        since = now - days * 86400
+        with self.lock:
+            cur = self.conn.execute(
+                "SELECT * FROM isp_events WHERE ts >= ? ORDER BY ts ASC, id ASC", (since,))
+            rows = [dict(r) for r in cur.fetchall()]
+        per: dict[str, dict] = {}
+        failovers = 0
+        for r in rows:
+            name = r["interface"] or "-"
+            st = per.setdefault(name, {"downtime_seconds": 0, "down_count": 0,
+                                       "currently_down": False, "_down_since": None})
+            if r["kind"] == "isp_failover":
+                failovers += 1
+            elif r["kind"] == "isp_down" and st["_down_since"] is None:
+                st["_down_since"] = r["ts"]
+                st["down_count"] += 1
+                st["currently_down"] = True
+            elif r["kind"] == "isp_up" and st["_down_since"] is not None:
+                st["downtime_seconds"] += max(0, r["ts"] - st["_down_since"])
+                st["_down_since"] = None
+                st["currently_down"] = False
+        for st in per.values():
+            if st["_down_since"] is not None:
+                st["downtime_seconds"] += max(0, now - st.pop("_down_since"))
+            else:
+                st.pop("_down_since", None)
+        return {"days": days, "since": since, "failovers": failovers, "interfaces": per}
 
     # ---- device intelligence (passive fingerprint + router inventory) -----
     def upsert_device_info(self, rows) -> None:

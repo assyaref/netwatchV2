@@ -211,6 +211,40 @@ class TestEmailTlsFallback(unittest.TestCase):
         self.assertIn("587", err)  # actionable hint about port/SSL mismatch
 
 
+class TestIspTracker(unittest.TestCase):
+    @staticmethod
+    def _isp(name, health, gw="103.131.245.33", avg=1.0, loss=0.0):
+        return {"name": name, "health": health, "gateway": gw, "running": True,
+                "disabled": False, "default_active": health in ("active", "degraded"),
+                "ping": {"avg_ms": avg, "loss_pct": loss, "error": ""}}
+
+    def test_down_then_up_with_duration(self):
+        tr = alertmod.IspEventTracker()
+        s1 = {"ok": True, "isps": [self._isp("ether1-WAN", "active")]}
+        self.assertEqual(tr.observe(s1, 1000.0), [])  # baseline
+        s2 = {"ok": True, "isps": [self._isp("ether1-WAN", "down", avg=None, loss=100.0)]}
+        ev = tr.observe(s2, 1060.0)
+        self.assertEqual([e["kind"] for e in ev], ["isp_down"])
+        self.assertIn("tidak menjawab ping", ev[0]["cause"])
+        ev2 = tr.observe(s1, 1060.0 + 1800)
+        self.assertEqual([e["kind"] for e in ev2], ["isp_up"])
+        self.assertIn("30m", ev2[0]["detail"])
+
+    def test_failover_and_degraded_recovered(self):
+        tr = alertmod.IspEventTracker()
+        tr.observe({"ok": True, "isps": [self._isp("ether1-WAN", "active"),
+                                         self._isp("ether2-INDIHOME", "standby", gw="192.168.100.1")]}, 1000.0)
+        ev = tr.observe({"ok": True, "isps": [self._isp("ether1-WAN", "standby"),
+                                              self._isp("ether2-INDIHOME", "active", gw="192.168.100.1")]}, 1060.0)
+        self.assertEqual([e["kind"] for e in ev], ["isp_failover"])
+        ev2 = tr.observe({"ok": True, "isps": [self._isp("ether1-WAN", "standby"),
+                                               self._isp("ether2-INDIHOME", "degraded", gw="192.168.100.1", avg=150.0, loss=25.0)]}, 1120.0)
+        self.assertEqual([e["kind"] for e in ev2], ["isp_degraded"])
+        ev3 = tr.observe({"ok": True, "isps": [self._isp("ether1-WAN", "standby"),
+                                               self._isp("ether2-INDIHOME", "active", gw="192.168.100.1")]}, 1180.0)
+        self.assertEqual([e["kind"] for e in ev3], ["isp_recovered"])
+
+
 class TestMonitorRules(unittest.TestCase):
     def setUp(self):
         self._tmpdir = tempfile.TemporaryDirectory()
@@ -302,6 +336,22 @@ class TestMonitorRules(unittest.TestCase):
         self.assertIn("10.99.0.20", devs)
         self.assertEqual(devs["10.99.0.20"]["hostname"], "inv-pc")
         self.assertEqual(devs["10.99.0.20"]["wifi"]["band"], "2.4 GHz")
+
+    def test_isp_down_up_events_logged_and_alerted(self):
+        down = {"ok": True, "isps": [{"name": "ether1-WAN", "health": "down", "gateway": "103.131.245.33",
+                                      "running": True, "disabled": False,
+                                      "ping": {"avg_ms": None, "loss_pct": 100.0, "error": ""}}]}
+        up = {"ok": True, "isps": [{"name": "ether1-WAN", "health": "active", "gateway": "103.131.245.33",
+                                    "running": True, "disabled": False,
+                                    "ping": {"avg_ms": 1.0, "loss_pct": 0.0, "error": ""}}]}
+        with mock.patch.object(alertmod._router, "isp_status", side_effect=[down, up]):
+            self.monitor.poll_once(now=2000.0)
+            self.monitor.poll_once(now=2600.0)
+        kinds = [e["kind"] for e in self.db.list_isp_events(limit=10, days=7, now=2600.0)]
+        self.assertEqual(kinds, ["isp_up", "isp_down"])
+        alert_kinds = [a["kind"] for a in self.db.list_alerts()]
+        self.assertIn("isp_down", alert_kinds)
+        self.assertIn("isp_up", alert_kinds)
 
     def test_disabled_alerts_still_log_nothing(self):
         alertmod.save_config({"enabled": False})

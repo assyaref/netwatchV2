@@ -288,8 +288,8 @@ function startPolling() {
   state.timers.push(setInterval(refreshTopTalkers, 60000));
   pollAlertToasts();
   state.timers.push(setInterval(pollAlertToasts, 30000));
-  refreshIsp();
-  state.timers.push(setInterval(() => refreshIsp(), 60000));
+  refreshIsp(); refreshIspLog();
+  state.timers.push(setInterval(() => { refreshIsp(); refreshIspLog(); }, 60000));
 }
 function stopPolling() { state.timers.forEach(clearInterval); state.timers = []; }
 
@@ -434,7 +434,37 @@ async function refreshIsp(force = false) {
     el.innerHTML = `<p class="muted">Gagal memuat status ISP: ${esc(e.message)}</p>`;
   }
 }
-$("#isp-refresh").addEventListener("click", () => refreshIsp(true));
+function fmtDurSec(sec) {
+  sec = Math.max(0, Math.round(sec || 0));
+  const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
+  const parts = [];
+  if (d) parts.push(`${d}d`);
+  if (h) parts.push(`${h}j`);
+  if (m) parts.push(`${m}m`);
+  if (!parts.length) parts.push(`${sec}s`);
+  return parts.join(" ");
+}
+async function refreshIspLog() {
+  const el = $("#isp-log"); if (!el) return;
+  try {
+    const r = await api("/api/isp/events?days=7&limit=30");
+    const s = r.summary || {};
+    const downSec = Object.values(s.interfaces || {}).reduce((a, x) => a + (x.downtime_seconds || 0), 0);
+    const sumEl = $("#isp-log-summary");
+    if (sumEl) sumEl.textContent = `7 hari: down ${fmtDurSec(downSec)} · failover ${s.failovers || 0}×`;
+    const clsOf = (kind) => kind === "isp_down" || kind === "router_unreachable" ? "down"
+      : kind === "isp_degraded" ? "degraded"
+      : kind === "isp_up" || kind === "isp_recovered" || kind === "router_recovered" ? "up" : "failover";
+    el.innerHTML = (r.events || []).map((ev) => `
+      <li class="isp-log-item log-${clsOf(ev.kind)}"><span class="isp-log-dot"></span>
+        <div class="isp-log-body"><div class="isp-log-title">${esc((ev.kind || "").replaceAll("_", " ").toUpperCase())}${ev.interface ? ` <span>${esc(ev.interface)}</span>` : ""}</div>
+        <div class="isp-log-detail">${esc(ev.detail || ev.cause || "")}</div></div>
+        <time>${fmtTs(ev.ts)}</time></li>`).join("") || '<li class="muted">Belum ada event ISP tercatat.</li>';
+  } catch (e) {
+    el.innerHTML = `<li class="muted">Log ISP tidak tersedia: ${esc(e.message)}</li>`;
+  }
+}
+$("#isp-refresh").addEventListener("click", () => { refreshIsp(true); refreshIspLog(); });
 
 /* ---------------- device list ---------------- */
 async function refreshDevices() {
