@@ -99,6 +99,8 @@ function toast(message, type = "info", opts = {}) {
 }
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
+  const dialog = $("#app-dialog");
+  if (dialog && !dialog.classList.contains("hidden")) return; // dialog handler owns Escape
   const box = $("#toasts");
   const last = box && box.lastElementChild;
   if (last && last._dismiss) last._dismiss();
@@ -106,6 +108,96 @@ document.addEventListener("keydown", (e) => {
 const toastSuccess = (msg, title) => toast(msg, "success", { title });
 const toastError = (msg, title) => toast(msg, "error", { title });
 const toastWarning = (msg, title) => toast(msg, "warning", { title });
+
+/* ---------------- themed app dialog (replaces native confirm/prompt) ---------------- */
+let activeDialog = null;
+function _dialogCancelValue() { return activeDialog && activeDialog.kind === "prompt" ? null : false; }
+function finishDialog(result) {
+  if (!activeDialog) return;
+  const cur = activeDialog;
+  activeDialog = null;
+  const dialog = $("#app-dialog");
+  if (dialog) dialog.classList.add("hidden");
+  cur.resolve(result);
+  if (cur.returnFocus && document.contains(cur.returnFocus)) {
+    try { cur.returnFocus.focus({ preventScroll: true }); } catch (e) { /* element gone */ }
+  }
+}
+function bindAppDialog() {
+  const dialog = $("#app-dialog");
+  if (!dialog || dialog.dataset.bound) return;
+  dialog.dataset.bound = "1";
+  const input = $("#app-dialog-input");
+  $("#app-dialog-confirm").addEventListener("click", () => {
+    finishDialog(activeDialog && activeDialog.kind === "prompt" ? input.value : true);
+  });
+  $("#app-dialog-cancel").addEventListener("click", () => finishDialog(_dialogCancelValue()));
+  $("#app-dialog-close").addEventListener("click", () => finishDialog(_dialogCancelValue()));
+  dialog.addEventListener("mousedown", (e) => { if (e.target === dialog) finishDialog(_dialogCancelValue()); });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); $("#app-dialog-confirm").click(); }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (!activeDialog) return;
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); finishDialog(_dialogCancelValue()); return; }
+    if (e.key !== "Tab") return;
+    const focusable = [...dialog.querySelectorAll("button, input")].filter((el) => !el.classList.contains("hidden") && el.offsetParent !== null);
+    if (!focusable.length) return;
+    const first = focusable[0], last = focusable[focusable.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  });
+}
+function openAppDialog(opts = {}) {
+  const dialog = $("#app-dialog");
+  const isPrompt = opts.kind === "prompt";
+  if (!dialog) return Promise.resolve(isPrompt ? null : false);
+  bindAppDialog();
+  if (activeDialog) finishDialog(isPrompt ? null : false);
+  const danger = !!opts.danger;
+  dialog.classList.toggle("app-dialog-danger", danger);
+  $("#app-dialog-icon").textContent = opts.icon || (danger ? "⚠" : isPrompt ? "✎" : "?");
+  $("#app-dialog-title").textContent = opts.title || "Konfirmasi";
+  $("#app-dialog-message").textContent = opts.message || "";
+  $("#app-dialog-confirm").textContent = opts.confirmLabel || "OK";
+  $("#app-dialog-cancel").textContent = opts.cancelLabel || "Batal";
+  const field = $("#app-dialog-field");
+  const input = $("#app-dialog-input");
+  field.classList.toggle("hidden", !isPrompt);
+  if (isPrompt) {
+    $("#app-dialog-label").textContent = opts.label || "Nilai";
+    input.type = opts.inputType || "text";
+    input.inputMode = opts.inputMode || "";
+    input.placeholder = opts.placeholder || "";
+    input.value = opts.value ?? "";
+    input.autocomplete = "off";
+  }
+  const chips = $("#app-dialog-chips");
+  const options = Array.isArray(opts.options) ? opts.options : [];
+  chips.innerHTML = "";
+  chips.classList.toggle("hidden", !options.length);
+  for (const opt of options) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = opt.label;
+    b.addEventListener("click", () => {
+      input.value = opt.value;
+      if (opts.chipSubmits !== false) finishDialog(input.value);
+    });
+    chips.appendChild(b);
+  }
+  dialog.classList.remove("hidden");
+  const promise = new Promise((resolve) => {
+    activeDialog = { resolve, kind: isPrompt ? "prompt" : "confirm", returnFocus: document.activeElement };
+  });
+  requestAnimationFrame(() => {
+    if (isPrompt) { input.focus(); input.select(); }
+    else $("#app-dialog-confirm").focus();
+  });
+  return promise;
+}
+function confirmDialog(opts = {}) { return openAppDialog({ ...opts, kind: "confirm" }); }
+function promptDialog(opts = {}) { return openAppDialog({ ...opts, kind: "prompt" }); }
 
 /* Toasts for new monitor alerts while the dashboard stays open.
    Baseline is set on the first poll so history is not replayed. */
@@ -714,7 +806,7 @@ $("#cred-form").addEventListener("submit", async (e) => {
 });
 
 $("#purge").addEventListener("click", async () => {
-  if (!confirm("Erase all collected traffic data? This cannot be undone.")) return;
+  if (!await confirmDialog({ title: "Hapus semua data?", message: "Traffic live dan histori SQLite akan dihapus. Audit log block/unblock tetap disimpan. Tindakan ini tidak dapat dibatalkan.", confirmLabel: "Hapus semua", danger: true, icon: "⚠" })) return;
   await api("/api/purge", { method: "POST" }).catch(() => {});
   state.lastEvent = 0; state.detail = null; $("#feed").innerHTML = "";
   typePrompt($("#purge-prompt"), "All collected data purged", "ok");
@@ -731,7 +823,7 @@ api("/api/session").then((s) => {
 async function renameIp(ip, current) {
   const dev = state.devices.find((d) => d.ip === ip);
   const cur = current || (dev ? dev.label : "") || (state.detail && state.detail.ip === ip ? (state.detail.label || "") : "");
-  const n = prompt(`Name for ${ip} (leave empty to clear)`, cur || "");
+  const n = await promptDialog({ title: "Nama IP", message: `Beri nama untuk ${ip}. Kosongkan untuk menghapus nama.`, label: "Nama perangkat", value: cur || "", placeholder: "mis. Kasir-1", confirmLabel: "Simpan nama", icon: "✎" });
   if (n === null) return;
   try {
     await api("/api/label", { method: "POST", body: JSON.stringify({ ip, name: n.trim() }) });
@@ -751,8 +843,8 @@ async function refreshBlocked() {
 async function blockTarget() {
   const ip = state.target; if (!ip) return;
   if ((state.blocked || []).some((b) => (b.address || "").split("/")[0] === ip)) { toastWarning(`${ip} sudah terblokir`, "Block IP"); return; }
-  if (!confirm(`Block IP ${ip} di MikroTik?`)) return;
-  const raw = prompt("Block duration in minutes (0 = permanent, 60 = 1 hour):", "60");
+  if (!await confirmDialog({ title: "Block perangkat", message: `IP ${ip} akan diblokir di MikroTik dan tidak bisa internet.`, confirmLabel: "Lanjut", danger: true, icon: "⛔" })) return;
+  const raw = await promptDialog({ title: "Durasi block", message: `Atur durasi block untuk ${ip}. Nilai 0 berarti permanen.`, label: "Durasi (menit)", value: "60", inputMode: "numeric", confirmLabel: "Block sekarang", danger: true, icon: "⛔", options: [{ label: "Permanen", value: "0" }, { label: "15 mnt", value: "15" }, { label: "1 jam", value: "60" }, { label: "4 jam", value: "240" }, { label: "24 jam", value: "1440" }] });
   if (raw === null) return;
   const mins = parseInt(raw, 10);
   if (isNaN(mins) || mins < 0 || mins > 10080) { toastError("Durasi block tidak valid (0–10080 menit)", "Block IP"); return; }
@@ -767,7 +859,7 @@ async function blockTarget() {
 }
 async function unblockTarget() {
   const ip = state.target; if (!ip) return;
-  if (!confirm(`Unblock IP ${ip} di MikroTik agar bisa internet kembali?`)) return;
+  if (!await confirmDialog({ title: "Unblock perangkat", message: `IP ${ip} akan dihapus dari daftar block MikroTik agar bisa internet kembali.`, confirmLabel: "Unblock sekarang", icon: "🔓" })) return;
   const done = toast(`Memproses unblock ${ip} di MikroTik…`, "info", { sticky: true, title: "Unblock IP" });
   try {
     const r = await api("/api/block", { method: "POST", body: JSON.stringify({ ip, unblock: true }) });

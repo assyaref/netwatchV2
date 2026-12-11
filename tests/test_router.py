@@ -191,7 +191,7 @@ class TestIspStatus(unittest.TestCase):
                  "gateway-status": "103.131.238.65 via ether1-WAN reachable"},
                 {"dst-address": "0.0.0.0/0", "gateway": "192.168.100.1", "distance": "2", "active": "false"},
                 {"dst-address": "103.131.238.64/29", "gateway": "", "gateway-status": "ether1-WAN reachable", "active": "true"},
-                {"dst-address": "192.168.100.0/24", "gateway": "", "in-interface": "ether2-INDIHOME", "active": "true"},
+                {"dst-address": "192.168.100.0/24", "gateway": "ether2-INDIHOME", "active": "true"},
                 {"dst-address": "192.168.65.0/24", "gateway": "", "in-interface": "ether4-LAN", "active": "true"},
             ],
             ping_map={

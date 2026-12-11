@@ -287,6 +287,27 @@
     </div>
   </div>
   <div id="toasts" aria-live="polite"></div>
+  <div id="app-dialog" class="app-dialog hidden" role="dialog" aria-modal="true" aria-labelledby="app-dialog-title" aria-describedby="app-dialog-message">
+    <div class="panel app-dialog-panel">
+      <div class="app-dialog-head">
+        <span id="app-dialog-icon" class="app-dialog-icon">?</span>
+        <div class="app-dialog-head-text">
+          <h2 id="app-dialog-title"></h2>
+          <p id="app-dialog-message"></p>
+        </div>
+        <button type="button" id="app-dialog-close" class="icon-btn app-dialog-close" aria-label="Tutup dialog">✕</button>
+      </div>
+      <label id="app-dialog-field" class="app-dialog-field hidden">
+        <span id="app-dialog-label"></span>
+        <input id="app-dialog-input" />
+      </label>
+      <div id="app-dialog-chips" class="app-dialog-chips hidden"></div>
+      <div class="app-dialog-actions">
+        <button type="button" id="app-dialog-cancel" class="ghost">Batal</button>
+        <button type="button" id="app-dialog-confirm">OK</button>
+      </div>
+    </div>
+  </div>
   <script src="/app.js"></script>
 </body>
 </html>

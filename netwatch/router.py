@@ -362,18 +362,36 @@ def isp_status(force: bool = False) -> dict:
     connected = []  # (network, interface) for mapping a gateway IP to its egress iface
     table_by_iface: dict[str, str] = {}
     for r in routes:
-        gw = (r.get("gateway") or "").strip()
-        if gw or r.get("dst-address") == "0.0.0.0/0":
+        if r.get("dst-address") == "0.0.0.0/0":
             continue
-        iface = (r.get("in-interface") or "").strip()
+        gw = (r.get("gateway") or "").strip()
+        # RouterOS REST represents connected routes in two ways: gateway is
+        # empty/with in-interface, or gateway itself is the interface name
+        # (e.g. dst 103.131.245.32/29 gateway ether1-WAN). The latter must
+        # not be skipped just because a gateway field is present.
+        if gw in _known_ifaces:
+            iface = gw
+        elif gw:
+            continue  # static route via a next-hop IP, not a connected network
+        else:
+            iface = (r.get("in-interface") or "").strip() or iface_from_status(r.get("gateway-status"))
         if not iface:
-            iface = iface_from_status(r.get("gateway-status"))
-        if iface:
-            table_by_iface[iface] = str(r.get("routing-table") or "main")
+            continue
+        table_by_iface[iface] = str(r.get("routing-table") or "main")
         try:
             connected.append((ipaddress.ip_network(r.get("dst-address", ""), strict=False), iface))
         except ValueError:
             continue
+
+    # Fallback mapping from the interfaces' own address networks. This works
+    # even if connected routes are absent from the REST route list.
+    addr_networks: list[tuple] = []
+    for iface_name, addrs in addr_by_iface.items():
+        for addr_text in addrs:
+            try:
+                addr_networks.append((ipaddress.ip_network(addr_text, strict=False), iface_name))
+            except ValueError:
+                continue
 
     def iface_for_gateway(gw_ip: str) -> str:
         try:
@@ -381,8 +399,8 @@ def isp_status(force: bool = False) -> dict:
         except ValueError:
             return ""
         best, best_len = "", -1
-        for net, iface in connected:
-            if addr in net and net.prefixlen > best_len:
+        for net, iface in connected + addr_networks:
+            if iface and addr in net and net.prefixlen > best_len:
                 best, best_len = iface, net.prefixlen
         return best
 
