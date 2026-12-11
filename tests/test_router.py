@@ -157,14 +157,16 @@ class TestIspStatus(unittest.TestCase):
                  "running": "true", "disabled": "false", "rx-byte": "999", "tx-byte": "999"},
             ],
             addresses=[
-                {"interface": "ether1-WAN", "address": "103.131.245.34/29"},
+                {"interface": "ether1-WAN", "address": "103.131.238.66/29", "disabled": "true"},
+                {"interface": "ether1-WAN", "address": "103.131.245.34/29", "disabled": "false"},
                 {"interface": "ether2-INDIHOME", "address": "192.168.100.242/24"},
                 {"interface": "ether4-LAN", "address": "192.168.65.3/24"},
             ],
             routes=[
-                {"dst-address": "0.0.0.0/0", "gateway": "103.131.238.65", "distance": "1", "active": "true"},
+                {"dst-address": "0.0.0.0/0", "gateway": "103.131.238.65", "distance": "1", "active": "true",
+                 "gateway-status": "103.131.238.65 via ether1-WAN reachable"},
                 {"dst-address": "0.0.0.0/0", "gateway": "192.168.100.1", "distance": "2", "active": "false"},
-                {"dst-address": "103.131.238.64/29", "gateway": "", "in-interface": "ether1-WAN", "active": "true"},
+                {"dst-address": "103.131.238.64/29", "gateway": "", "gateway-status": "ether1-WAN reachable", "active": "true"},
                 {"dst-address": "192.168.100.0/24", "gateway": "", "in-interface": "ether2-INDIHOME", "active": "true"},
                 {"dst-address": "192.168.65.0/24", "gateway": "", "in-interface": "ether4-LAN", "active": "true"},
             ],
@@ -186,6 +188,7 @@ class TestIspStatus(unittest.TestCase):
             self.assertEqual(primary["health"], "active")
             self.assertEqual(secondary["health"], "standby")
             self.assertEqual(primary["gateway"], "103.131.238.65")
+            self.assertEqual(primary["addresses"], ["103.131.245.34/29"])  # disabled address filtered
             self.assertEqual(primary["comment"], "INTERNET ISP HOSNET")
             self.assertEqual(primary["rx_bytes"], 123456789)
             self.assertAlmostEqual(primary["ping"]["avg_ms"], 1.33, places=2)

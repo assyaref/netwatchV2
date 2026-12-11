@@ -227,17 +227,20 @@ function sparkSvg(values, color) {
   const line = pts.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
   return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true"><polygon points="0,${h} ${line} ${w},${h}" fill="${color}" opacity="0.22"/><polyline points="${line}" fill="none" stroke="${color}" stroke-width="1.8"/></svg>`;
 }
-function barsSvg(values, color) {
-  const vals = (values || []).filter((v) => v != null);
-  const w = 120, h = 36;
-  if (!vals.length) return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true"><line x1="0" y1="${h - 2}" x2="${w}" y2="${h - 2}" stroke="${color}" stroke-width="1.5" opacity=".5"/></svg>`;
-  const max = Math.max(...vals, 1);
-  const slot = w / vals.length;
-  const rects = vals.map((v, idx) => {
-    const bh = Math.max(2, (v / max) * (h - 6));
-    return `<rect x="${(idx * slot + slot * 0.2).toFixed(1)}" y="${(h - 2 - bh).toFixed(1)}" width="${(slot * 0.6).toFixed(1)}" height="${bh.toFixed(1)}" rx="1" fill="${color}"/>`;
-  }).join("");
-  return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true">${rects}</svg>`;
+function dualSparkSvg(rxVals, txVals) {
+  const clean = (vals) => (vals || []).filter((v) => v != null);
+  const rx = clean(rxVals), tx = clean(txVals);
+  const w = 160, h = 34;
+  const all = [...rx, ...tx];
+  if (all.length < 2) return `<svg class="spark spark-dual" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true"><line x1="0" y1="${h - 2}" x2="${w}" y2="${h - 2}" stroke="#38BDF8" stroke-width="1.5" opacity=".5"/></svg>`;
+  const max = Math.max(...all, 1);
+  const series = (vals, color, fill) => {
+    if (vals.length < 2) return "";
+    const pts = vals.map((v, idx) => [(idx / (vals.length - 1)) * w, h - 2 - (v / max) * (h - 6)]);
+    const line = pts.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+    return `${fill ? `<polygon points="0,${h} ${line} ${w},${h}" fill="${color}" opacity="0.16"/>` : ""}<polyline points="${line}" fill="none" stroke="${color}" stroke-width="1.6"/>`;
+  };
+  return `<svg class="spark spark-dual" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true">${series(rx, "#38BDF8", true)}${series(tx, "#C084FC", false)}</svg>`;
 }
 function fmtBps(bps) { return bps == null ? "—" : fmtRate(bps / 8); }
 function formatUptime(raw) {
@@ -265,21 +268,22 @@ function ispCard(i, totalTraffic = 0) {
   return `<div class="isp-card isp-${health}">
     <div class="isp-head">
       <span class="isp-avatar ${isLan ? "avatar-lan" : "avatar-wan"}">${isLan ? '<span class="isp-avatar-dot"></span>' : "🌐"}</span>
-      <div><div class="isp-name">${esc(i.name)}</div>
+      <div class="isp-head-text"><div class="isp-name">${esc(i.name)}</div>
       <div class="isp-sub">${esc(isLan ? "Interface Lokal (LAN)" : "Interface Internet (Publik)")}</div></div>
       <span class="isp-badge">${badge}</span>
     </div>
-    <div class="isp-metrics">
-      <div class="isp-metric"><div class="isp-metric-label"><span class="isp-metric-icon ic-down">↓</span>Download</div><div class="isp-metric-value">${fmtBps(i.rx_bps)}</div>${sparkSvg(hist.map((p) => p.rx_bps), "#38BDF8")}</div>
-      <div class="isp-metric"><div class="isp-metric-label"><span class="isp-metric-icon ic-up">↑</span>Upload</div><div class="isp-metric-value">${fmtBps(i.tx_bps)}</div>${sparkSvg(hist.map((p) => p.tx_bps), "#C084FC")}</div>
-      <div class="isp-metric"><div class="isp-metric-label"><span class="isp-metric-icon ic-total">◷</span>Traffic (Total)</div><div class="isp-metric-value">${fmtBytes(totalBytes)}</div>${barsSvg(hist.map((p) => p.total), "#2DD4BF")}</div>
+    <div class="isp-stats">
+      <div class="isp-stat"><span class="isp-stat-label"><i class="ic-down"></i>Down</span><b>${fmtBps(i.rx_bps)}</b></div>
+      <div class="isp-stat"><span class="isp-stat-label"><i class="ic-up"></i>Up</span><b>${fmtBps(i.tx_bps)}</b></div>
+      <div class="isp-stat"><span class="isp-stat-label"><i class="ic-total"></i>Total</span><b>${fmtBytes(totalBytes)}</b></div>
     </div>
+    ${dualSparkSvg(hist.map((p) => p.rx_bps), hist.map((p) => p.tx_bps))}
     <dl class="isp-meta">
       <div><dt>IP Address</dt><dd>${esc((i.addresses || [])[0] || "—")}</dd></div>
       <div><dt>Routing Table</dt><dd><span class="isp-route-badge${isLan ? " route-lan" : ""}">${esc(routeLabel)}</span></dd></div>
       <div><dt>Gateway</dt><dd>${esc(i.gateway || "—")}</dd></div>
       <div><dt>Uptime</dt><dd>${esc(formatUptime(i.uptime))}</dd></div>
-      ${isLan ? "" : `<div><dt>Latency ke Gateway</dt><dd><span class="${latencyClass(ping)}">${esc(lat)}</span>${loss}</dd></div>`}
+      ${isLan ? "" : `<div><dt>Latency</dt><dd><span class="${latencyClass(ping)}">${esc(lat)}</span>${loss}</dd></div>`}
     </dl>
     <div class="isp-util-row"><div class="isp-util"><span class="isp-util-fill" style="width:${share}%"></span></div><span class="isp-conn isp-conn-${health}"><span class="isp-conn-dot"></span>${connLabel}</span></div>
   </div>`;

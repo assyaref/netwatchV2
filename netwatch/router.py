@@ -292,8 +292,32 @@ def isp_status(force: bool = False) -> dict:
 
     addr_by_iface: dict[str, list[str]] = {}
     for a in addresses:
-        if a.get("interface"):
+        # Skip disabled addresses (e.g. an old /29 address with flag X) so the
+        # card shows the address that is actually in use.
+        if a.get("interface") and str(a.get("disabled", "")).lower() != "true":
             addr_by_iface.setdefault(a["interface"], []).append(a.get("address", ""))
+
+    _known_ifaces = {i.get("name", "") for i in interfaces}
+
+    def iface_from_status(status) -> str:
+        """Interface name embedded in a route's gateway-status string.
+
+        Shapes seen in RouterOS REST: 'ether1-WAN reachable' (connected) and
+        '103.131.238.65 via ether1-WAN reachable' (default). Prefer an exact
+        known interface name token; fall back to the 'via' successor or the
+        first token for connected routes.
+        """
+        toks = str(status or "").split()
+        for tok in toks:
+            if tok in _known_ifaces:
+                return tok
+        if "via" in toks:
+            idx = toks.index("via")
+            if idx + 1 < len(toks):
+                return toks[idx + 1]
+        if toks and not toks[0][0].isdigit() and toks[0] != "reachable":
+            return toks[0]
+        return ""
 
     connected = []  # (network, interface) for mapping a gateway IP to its egress iface
     table_by_iface: dict[str, str] = {}
@@ -302,9 +326,8 @@ def isp_status(force: bool = False) -> dict:
         if gw or r.get("dst-address") == "0.0.0.0/0":
             continue
         iface = (r.get("in-interface") or "").strip()
-        if not iface and r.get("gateway-status"):
-            parts = str(r["gateway-status"]).split()
-            iface = parts[1] if len(parts) > 1 else ""
+        if not iface:
+            iface = iface_from_status(r.get("gateway-status"))
         if iface:
             table_by_iface[iface] = str(r.get("routing-table") or "main")
         try:
@@ -328,6 +351,8 @@ def isp_status(force: bool = False) -> dict:
     for r in default_routes:
         gw = (r.get("gateway") or "").strip()
         iface = iface_for_gateway(gw)
+        if iface not in _known_ifaces:
+            iface = iface_from_status(r.get("gateway-status")) or iface
         if iface:
             routes_by_iface.setdefault(iface, []).append(
                 {"gateway": gw, "distance": r.get("distance", ""),

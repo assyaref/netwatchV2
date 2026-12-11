@@ -183,14 +183,21 @@ button.link { background: none; border: none; padding: 0 0 0 10px; font-size: 11
 .tile b { font-size: 20px; }
 .chart-panel canvas { display: block; width: 100%; height: 180px; padding: 6px 8px 8px; }
 .isp-body { padding: 12px; }
-.isp-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-@media (max-width: 900px) { .isp-grid { grid-template-columns: 1fr; } }
-.isp-card { border: 1px solid var(--line); border-radius: 12px; padding: 16px; background: linear-gradient(180deg, #0B1D33, var(--panel)); }
+.isp-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 1150px) { .isp-grid { grid-template-columns: 1fr; } }
+.isp-card { border: 1px solid var(--line); border-radius: 12px; padding: 12px; background: linear-gradient(180deg, #0B1D33, var(--panel)); }
 .isp-card.isp-active { border-color: rgba(0, 214, 143, .55); box-shadow: 0 0 14px rgba(0, 214, 143, .18); }
 .isp-card.isp-degraded { border-color: var(--gold); box-shadow: inset 0 0 0 1px rgba(240, 179, 35, .25); }
 .isp-card.isp-down { border-color: var(--danger); background: linear-gradient(180deg, rgba(255, 53, 79, .10), var(--panel)); opacity: .92; }
 .isp-card.isp-standby { opacity: .95; }
-.isp-avatar { width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center; flex: none; font-size: 20px; color: #fff; }
+.isp-avatar { width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; flex: none; font-size: 15px; color: #fff; }
+.isp-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px; }
+.isp-stat { min-width: 0; }
+.isp-stat-label { display: flex; align-items: center; gap: 5px; font-size: 10px; color: var(--dim); text-transform: uppercase; letter-spacing: .08em; }
+.isp-stat-label i { width: 16px; height: 16px; border-radius: 5px; display: inline-grid; place-items: center; font-style: normal; font-size: 10px; color: #fff; flex: none; }
+.isp-stat b { display: block; font-size: 15px; color: var(--text-hi); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.spark-dual { height: 30px; margin-top: 8px; }
+.isp-head-text { min-width: 0; }
 .avatar-wan { background: radial-gradient(circle at 35% 35%, #38BDF8, #075985); box-shadow: 0 0 12px rgba(56, 189, 248, .45); }
 .avatar-lan { background: radial-gradient(circle at 35% 35%, #FBBF24, #9A3412); }
 .isp-avatar-dot { width: 14px; height: 14px; border-radius: 50%; background: #FDE68A; box-shadow: 0 0 8px rgba(251, 191, 36, .8); }
@@ -229,7 +236,7 @@ button.link { background: none; border: none; padding: 0 0 0 10px; font-size: 11
 @media (prefers-reduced-motion: reduce) { .isp-pill.isp-active .isp-pill-dot { animation: none; } }
 .lat-good { color: var(--up); } .lat-warn { color: var(--gold); } .lat-bad { color: var(--danger); }
 .isp-head { display: flex; align-items: center; gap: 12px; }
-.isp-name { font-size: 16px; font-weight: 700; color: var(--text-hi); }
+.isp-name { font-size: 14px; font-weight: 700; color: var(--text-hi); white-space: nowrap; }
 .isp-sub { color: var(--dim); font-size: 11px; margin-top: 2px; }
 .isp-badge { margin-left: auto; font-size: 11px; font-weight: 700; border-radius: 999px; padding: 4px 10px; border: 1px solid var(--line-hi); color: var(--dim); white-space: nowrap; background: rgba(5, 11, 21, .5); }
 .isp-active .isp-badge { color: #06281A; background: var(--up); border-color: var(--up); }
