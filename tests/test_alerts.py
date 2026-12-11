@@ -221,6 +221,16 @@ class TestMonitorRules(unittest.TestCase):
         self.store = Store(["10.99.0.0/24"])
         self.sender = FakeSender()
         self.monitor = alertmod.AlertsMonitor(self.store, self.db, sender=self.sender)
+        # Never touch a real router from unit tests: stub ISP/inventory reads.
+        self._router_patches = [
+            mock.patch.object(alertmod._router, "isp_status",
+                              lambda force=False: {"ok": False, "error": "test stub", "isps": []}),
+            mock.patch.object(alertmod._router, "device_inventory",
+                              lambda force=False: {"ok": False, "error": "test stub", "devices": []}),
+        ]
+        for p in self._router_patches:
+            p.start()
+            self.addCleanup(p.stop)
 
     def tearDown(self):
         self.db.close()
@@ -279,6 +289,19 @@ class TestMonitorRules(unittest.TestCase):
         fails = [a for a in self.db.list_alerts() if a["kind"] == "isp_failover"]
         self.assertEqual(len(fails), 1)
         self.assertIn("ether2-INDIHOME", fails[0]["detail"])
+
+    def test_router_inventory_enriches_store(self):
+        inv = {"ok": True, "devices": [{
+            "ip": "10.99.0.20", "mac": "3c:07:54:11:22:33", "hostname": "inv-pc",
+            "wifi": {"signal_strength": "-60dBm", "band": "2.4 GHz"},
+            "router": {"arp_interface": "ether4-LAN"},
+        }]}
+        with mock.patch.object(alertmod._router, "device_inventory", lambda force=False: inv):
+            self.monitor.poll_once()
+        devs = {d["ip"]: d for d in self.store.list_devices()}
+        self.assertIn("10.99.0.20", devs)
+        self.assertEqual(devs["10.99.0.20"]["hostname"], "inv-pc")
+        self.assertEqual(devs["10.99.0.20"]["wifi"]["band"], "2.4 GHz")
 
     def test_disabled_alerts_still_log_nothing(self):
         alertmod.save_config({"enabled": False})

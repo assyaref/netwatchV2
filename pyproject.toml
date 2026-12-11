@@ -20,4 +20,4 @@ netwatchv2 = "netwatch.server:main"
 packages = ["netwatch"]
 
 [tool.setuptools.package-data]
-netwatch = ["static/*"]
+netwatch = ["static/*", "oui.txt"]

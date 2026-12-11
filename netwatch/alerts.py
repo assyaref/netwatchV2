@@ -347,6 +347,7 @@ class AlertsMonitor:
         self._offline_alerted: set[str] = set()
         self._domain_alerted: set[tuple] = set()
         self._isp_active: tuple | None = None
+        self._last_inventory_poll = 0.0
 
     # -- helpers ---------------------------------------------------------
     def _trigger(self, cfg, kind, ip, title, body, detail, fields=None, summary=None):
@@ -398,6 +399,27 @@ class AlertsMonitor:
                                 ("Gateway aktif", gw or "-")],
                         summary=f"Koneksi internet kini lewat {cur} (sebelumnya {prev}).")
                 self._isp_active = active
+
+        # Router inventory (DHCP/ARP/Wi-Fi) every ~2 minutes, independent of
+        # alert enablement: it enriches device intelligence in the dashboard.
+        if now - self._last_inventory_poll >= 120:
+            self._last_inventory_poll = now
+            try:
+                inv = _router.device_inventory()
+            except Exception:
+                inv = {}
+            if inv.get("ok"):
+                for e in inv.get("devices", []):
+                    try:
+                        self.store.set_device_info(
+                            e["ip"], mac=e.get("mac"), hostname=e.get("hostname"),
+                            source="mikrotik", wifi=e.get("wifi"),
+                            router=e.get("router"),
+                            first_seen=e.get("last_seen_epoch"),
+                            last_seen=e.get("last_seen_epoch"),
+                            evidence=f"mikrotik:{(e.get('router') or {}).get('actual_interface') or (e.get('router') or {}).get('arp_interface') or ''}")
+                    except Exception:
+                        pass
 
         # new unknown device
         if self._known_at_start is None:

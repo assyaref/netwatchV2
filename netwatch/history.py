@@ -10,6 +10,7 @@ per packet and HistoryRecorder flushes them every ~30 seconds.
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 import time
@@ -36,6 +37,8 @@ CREATE TABLE IF NOT EXISTS domain_hourly (
     PRIMARY KEY (ip, hour_ts, domain));
 CREATE TABLE IF NOT EXISTS seen_devices (
     ip TEXT PRIMARY KEY, first_seen REAL NOT NULL, last_seen REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS device_info (
+    ip TEXT PRIMARY KEY, info_json TEXT NOT NULL, updated_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS alerts (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL,
     kind TEXT NOT NULL, ip TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '',
@@ -172,11 +175,42 @@ class HistoryDB:
             }
 
     def purge(self) -> None:
-        """Erase traffic/domain/seen/alert history. The audit log is kept."""
+        """Erase traffic/domain/seen/alert/history info. The audit log is kept."""
         with self.lock:
-            for tbl in ("traffic_hourly", "domain_hourly", "seen_devices", "alerts"):
+            for tbl in ("traffic_hourly", "domain_hourly", "seen_devices", "alerts", "device_info"):
                 self.conn.execute(f"DELETE FROM {tbl}")
             self.conn.commit()
+
+    # ---- device intelligence (passive fingerprint + router inventory) -----
+    def upsert_device_info(self, rows) -> None:
+        """rows: iterable of {'ip': ..., ...info fields} snapshots."""
+        prepared = []
+        for row in rows or []:
+            row = dict(row)
+            ip = row.pop("ip", None)
+            if not ip:
+                continue
+            prepared.append((ip, json.dumps(row, ensure_ascii=False), time.time()))
+        if not prepared:
+            return
+        with self.lock:
+            self.conn.executemany(
+                """INSERT INTO device_info (ip, info_json, updated_at) VALUES (?, ?, ?)
+                   ON CONFLICT(ip) DO UPDATE SET
+                     info_json = excluded.info_json, updated_at = excluded.updated_at""",
+                prepared)
+            self.conn.commit()
+
+    def all_device_info(self) -> dict[str, dict]:
+        with self.lock:
+            cur = self.conn.execute("SELECT ip, info_json FROM device_info")
+            out = {}
+            for r in cur.fetchall():
+                try:
+                    out[r["ip"]] = json.loads(r["info_json"])
+                except (ValueError, TypeError):
+                    continue
+            return out
 
     # ---- seen registry -----------------------------------------------------
     def all_seen(self) -> dict[str, float]:
@@ -249,6 +283,9 @@ class HistoryRecorder:
             self.db.record_traffic(traffic)
         if domains:
             self.db.record_domains(domains)
+        infos = self.store.drain_device_info()
+        if infos:
+            self.db.upsert_device_info(infos)
 
     def _loop(self) -> None:
         while not self._stop.wait(self.interval):

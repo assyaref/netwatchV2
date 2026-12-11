@@ -19,6 +19,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
+
+from .oui import normalize_mac
 
 CFG = os.path.join(os.path.expanduser("~"), ".netwatch", "router.json")
 BLOCKED_LIST = "netwatch_blocked"
@@ -200,6 +203,8 @@ def unblock_ip(ip, user: str = "operator") -> dict:
 ISP_CACHE_SECONDS = 45
 _isp_cache: dict = {"ts": 0.0, "data": None}
 _isp_lock = threading.Lock()
+_isp_prev: dict[str, tuple] = {}   # name -> (ts, rx_bytes, tx_bytes) for rate calc
+_isp_hist: dict[str, deque] = {}   # name -> recent samples for sparklines
 _DURATION_RE = re.compile(r"(\d+(?:\.\d+)?)(us|ms|s|m)?")
 
 
@@ -272,6 +277,12 @@ def isp_status(force: bool = False) -> dict:
     interfaces = fetch("interface")
     addresses = fetch("ip/address")
     routes = fetch("ip/route")
+    try:
+        resource = _rest("GET", "system/resource")
+        router_uptime = str(resource.get("uptime") or "") if isinstance(resource, dict) else ""
+    except RouterError as e:
+        errors.append(f"system/resource: {e}")
+        router_uptime = ""
     if errors and not interfaces and not addresses and not routes:
         data = {"ok": False, "error": "; ".join(errors)[:300], "errors": errors,
                 "isps": [], "checked_at": now}
@@ -285,6 +296,7 @@ def isp_status(force: bool = False) -> dict:
             addr_by_iface.setdefault(a["interface"], []).append(a.get("address", ""))
 
     connected = []  # (network, interface) for mapping a gateway IP to its egress iface
+    table_by_iface: dict[str, str] = {}
     for r in routes:
         gw = (r.get("gateway") or "").strip()
         if gw or r.get("dst-address") == "0.0.0.0/0":
@@ -293,6 +305,8 @@ def isp_status(force: bool = False) -> dict:
         if not iface and r.get("gateway-status"):
             parts = str(r["gateway-status"]).split()
             iface = parts[1] if len(parts) > 1 else ""
+        if iface:
+            table_by_iface[iface] = str(r.get("routing-table") or "main")
         try:
             connected.append((ipaddress.ip_network(r.get("dst-address", ""), strict=False), iface))
         except ValueError:
@@ -317,6 +331,7 @@ def isp_status(force: bool = False) -> dict:
         if iface:
             routes_by_iface.setdefault(iface, []).append(
                 {"gateway": gw, "distance": r.get("distance", ""),
+                 "routing_table": str(r.get("routing-table") or "main"),
                  "active": str(r.get("active", "")).lower() == "true"})
 
     # If the interface fetch failed, synthesize stubs for WAN interfaces known
@@ -334,13 +349,31 @@ def isp_status(force: bool = False) -> dict:
             return True
         return any(w in label for w in ("wan", "indihome", "internet", "isp"))
 
+    def is_lan(iface: dict) -> bool:
+        name = iface.get("name", "")
+        if name in routes_by_iface:
+            return False
+        label = f"{name} {iface.get('comment', '')}".lower()
+        if "lan" in label:
+            return True
+        for a in addr_by_iface.get(name, []):
+            try:
+                if ipaddress.ip_address(a.split("/")[0]).is_private:
+                    return True
+            except ValueError:
+                continue
+        return False
+
     isps = []
     for iface in interfaces:
         name = iface.get("name", "")
         if iface.get("type") not in ("ether", None) and not name.startswith("ether"):
             continue
-        if not is_wan(iface):
+        wan = is_wan(iface)
+        lan = is_lan(iface) if not wan else False
+        if not wan and not lan:
             continue
+        kind = "lan" if lan else "wan"
         iface_routes = routes_by_iface.get(name, [])
         active_routes = [r for r in iface_routes if r["active"]]
         gateway = (active_routes or iface_routes or [{}])[0].get("gateway", "")
@@ -353,16 +386,171 @@ def isp_status(force: bool = False) -> dict:
             tx = int(iface.get("tx-byte") or 0)
         except (TypeError, ValueError):
             rx = tx = 0
+        running = str(iface.get("running", "")).lower() == "true"
+        disabled = str(iface.get("disabled", "")).lower() == "true"
+        avg_ms = ping.get("avg_ms")
+        loss = ping.get("loss_pct")
+        if disabled or not running:
+            health, health_label = "down", "DOWN"
+        elif kind == "lan":
+            health, health_label = "active", "Aktif"
+        elif active_routes:
+            if avg_ms is None or avg_ms >= 100 or (loss is not None and loss >= 20):
+                health, health_label = "degraded", "TERDEGRADASI"
+            else:
+                health, health_label = "active", "JALUR AKTIF"
+        else:
+            health, health_label = "standby", "STANDBY"
+        # Rates from counter deltas between fresh fetches + sparkline history.
+        prev = _isp_prev.get(name)
+        rx_bps = tx_bps = None
+        if prev and now > prev[0]:
+            dt = now - prev[0]
+            rx_bps = max(0, rx - prev[1]) * 8 / dt
+            tx_bps = max(0, tx - prev[2]) * 8 / dt
+        _isp_prev[name] = (now, rx, tx)
+        hist = _isp_hist.setdefault(name, deque(maxlen=48))
+        hist.append({"ts": now, "rx_bps": rx_bps, "tx_bps": tx_bps, "total": rx + tx})
+        routing_table = ((iface_routes[0].get("routing_table") if iface_routes else None)
+                         or table_by_iface.get(name) or "main")
+        if kind == "lan":
+            routing_table = "LAN"
         isps.append({
-            "name": name, "comment": iface.get("comment", ""),
-            "running": str(iface.get("running", "")).lower() == "true",
-            "disabled": str(iface.get("disabled", "")).lower() == "true",
+            "name": name, "comment": iface.get("comment", ""), "kind": kind,
+            "running": running, "disabled": disabled,
+            "health": health, "health_label": health_label,
             "addresses": addrs, "gateways": iface_routes,
             "gateway": gateway, "default_active": bool(active_routes),
-            "rx_bytes": rx, "tx_bytes": tx, "ping": ping,
+            "routing_table": routing_table, "uptime": router_uptime,
+            "rx_bytes": rx, "tx_bytes": tx,
+            "rx_bps": rx_bps, "tx_bps": tx_bps, "history": list(hist),
+            "ping": ping,
         })
     isps.sort(key=lambda x: (not x["default_active"], x["name"]))
-    data = {"ok": True, "error": "", "errors": errors, "isps": isps, "checked_at": now}
+    data = {"ok": True, "error": "", "errors": errors, "isps": isps,
+            "router_uptime": router_uptime, "checked_at": now}
     with _isp_lock:
         _isp_cache.update(ts=now, data=data)
+    return data
+
+
+# ---- device inventory: DHCP leases + ARP + wireless registrations ---------
+INVENTORY_CACHE_SECONDS = 120
+_inv_cache: dict = {"ts": 0.0, "data": None}
+_inv_lock = threading.Lock()
+
+
+def _band_label(freq_mhz) -> str | None:
+    try:
+        f = int(freq_mhz)
+    except (TypeError, ValueError):
+        return None
+    if 2400 <= f < 2500:
+        return "2.4 GHz"
+    if 5000 <= f < 6000:
+        return "5 GHz"
+    if 6000 <= f < 7200:
+        return "6 GHz"
+    return f"{f} MHz"
+
+
+def device_inventory(force: bool = False) -> dict:
+    """Per-IP device data from the router: DHCP leases, ARP entries, and
+    wireless client registrations (Wi-Fi signal/rates/band), merged by IP/MAC.
+    Cached for INVENTORY_CACHE_SECONDS; sections fail independently."""
+    now = time.time()
+    with _inv_lock:
+        if not force and _inv_cache["data"] is not None \
+                and now - _inv_cache["ts"] < INVENTORY_CACHE_SECONDS:
+            return _inv_cache["data"]
+    errors: list[str] = []
+
+    def fetch(path):
+        try:
+            value = _rest("GET", path)
+        except RouterError as e:
+            errors.append(f"{path}: {e}")
+            return []
+        return value if isinstance(value, list) else []
+
+    leases = fetch("ip/dhcp-server/lease")
+    arps = fetch("ip/arp")
+    wireless = fetch("interface/wireless/registration-table")
+
+    by_ip: dict[str, dict] = {}
+
+    def entry(ip: str) -> dict:
+        return by_ip.setdefault(ip, {"ip": ip, "mac": None, "hostname": None,
+                                     "wifi": None, "router": {}})
+
+    for lease in leases:
+        ip = str(lease.get("address") or "").strip()
+        if not ip:
+            continue
+        e = entry(ip)
+        e["mac"] = normalize_mac(lease.get("mac-address")) or e["mac"]
+        e["hostname"] = lease.get("host-name") or e["hostname"]
+        router_info = {
+            "dhcp_status": lease.get("status"), "dhcp_server": lease.get("server"),
+            "lease_comment": lease.get("comment"),
+            "actual_interface": lease.get("actual-interface"),
+            "dynamic": lease.get("dynamic"),
+        }
+        e["router"].update({k: v for k, v in router_info.items() if v not in (None, "")})
+        seen_ms = _duration_ms(lease.get("last-seen"))
+        if seen_ms is not None:
+            e["last_seen_epoch"] = now - seen_ms / 1000
+
+    for arp in arps:
+        ip = str(arp.get("address") or "").strip()
+        if not ip:
+            continue
+        e = entry(ip)
+        if not e["mac"]:
+            e["mac"] = normalize_mac(arp.get("mac-address"))
+        e["router"].update({k: v for k, v in {
+            "arp_interface": arp.get("interface"), "arp_dynamic": arp.get("dynamic"),
+            "arp_invalid": arp.get("invalid"), "arp_published": arp.get("published"),
+        }.items() if v not in (None, "")})
+
+    wifi_by_mac: dict[str, dict] = {}
+    for w in wireless:
+        mac = normalize_mac(w.get("mac-address"))
+        if not mac:
+            continue
+        signal_raw = str(w.get("signal-strength") or "")
+        m = re.search(r"-?\d+", signal_raw)
+        act_ms = _duration_ms(w.get("last-activity"))
+        wifi_by_mac[mac] = {
+            k: v for k, v in {
+                "interface": w.get("interface"),
+                "signal_strength": signal_raw or None,
+                "signal_dbm": int(m.group()) if m else None,
+                "frequency": w.get("frequency"),
+                "band": _band_label(w.get("frequency")),
+                "tx_rate": w.get("tx-rate"), "rx_rate": w.get("rx-rate"),
+                "tx_ccq": w.get("tx-ccq"), "rx_ccq": w.get("rx-ccq"),
+                "distance": w.get("distance"),
+                "radio_name": w.get("radio-name"),
+                "comment": w.get("comment"),
+                "last_activity_epoch": (now - act_ms / 1000) if act_ms is not None else None,
+            }.items() if v not in (None, "")}
+
+    for e in by_ip.values():
+        if e["mac"] and e["mac"] in wifi_by_mac:
+            e["wifi"] = wifi_by_mac[e["mac"]]
+
+    devices = [{**e, "router": e["router"]} for e in by_ip.values()]
+    try:
+        devices.sort(key=lambda x: ipaddress.ip_address(x["ip"]))
+    except ValueError:
+        devices.sort(key=lambda x: x["ip"])
+    if errors and not devices:
+        data = {"ok": False, "error": "; ".join(errors)[:300], "errors": errors,
+                "devices": [], "checked_at": now}
+    else:
+        data = {"ok": True, "error": "", "errors": errors,
+                "devices": devices, "checked_at": now}
+    with _inv_lock:
+        _inv_cache.update(ts=now, data=data)
     return data

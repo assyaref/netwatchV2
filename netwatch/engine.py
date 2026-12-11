@@ -56,6 +56,8 @@ class Engine:
                     from .alerts import AlertsMonitor
                     from .history import HistoryDB, HistoryRecorder
                     self.history_db = HistoryDB()
+                    for _ip, _info in self.history_db.all_device_info().items():
+                        self.store.seed_device_info(_ip, _info)
                     self.recorder = HistoryRecorder(self.store, self.history_db)
                     self.recorder.start()
                     self.monitor = AlertsMonitor(self.store, self.history_db)

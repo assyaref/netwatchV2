@@ -146,7 +146,7 @@ function showLogin(setup = false) {
 const ASSET_SORTS = ["ip-asc", "ip-desc", "bandwidth", "name", "last-seen"];
 const savedSort = (() => { try { return localStorage.getItem("netwatch-asset-sort"); } catch { return null; } })();
 const state = { target: null, devices: [], detail: null, lastEvent: 0, tab: "sites", timers: [], sort: ASSET_SORTS.includes(savedSort) ? savedSort : "ip-asc",
-  chartRange: "live", chartData: null, chartLabel: "-120s", historyFetchedAt: 0, historyIp: null, blocked: [] };
+  chartRange: "live", chartData: null, chartLabel: "-120s", historyFetchedAt: 0, historyIp: null, blocked: [], ispActive: [] };
 
 function showApp() {
   $("#login").classList.add("hidden");
@@ -184,25 +184,104 @@ async function refreshStatus() {
   $("#pw-alert").classList.toggle("hidden", !s.default_password);
   if (s.error) $("#engine-alert-text").textContent = s.error;
   const up = Math.floor(s.uptime), h = Math.floor(up / 3600), m = Math.floor((up % 3600) / 60);
-  $("#sysline").textContent = `v${s.version} · SUBNET ${s.subnets.join(", ")} · IFACE ${s.iface} · ${s.devices} ASSETS · ${s.packets.toLocaleString()} PKTS · UPTIME ${h}h${String(m).padStart(2, "0")}m · ASSYAREF.DEV` + (s.hint ? " · ⚠ CHECK SETTINGS (visibility hint)" : "");
+  const activeIsps = (state.ispActive || []).join("+");
+  $("#sysline").textContent = `v${s.version} · SUBNET ${s.subnets.join(", ")} · IFACE ${s.iface} · ${s.devices} ASSETS · ${s.packets.toLocaleString()} PKTS · UPTIME ${h}h${String(m).padStart(2, "0")}m` + (activeIsps ? ` · ISP AKTIF: ${activeIsps}` : "") + ` · ASSYAREF.DEV` + (s.hint ? " · ⚠ CHECK SETTINGS (visibility hint)" : "");
 }
 
 /* ---------------- dual ISP monitor ---------------- */
-function ispCard(i) {
-  const state = (!i.running || i.disabled) ? ["down", "DOWN"] : i.default_active ? ["active", "JALUR AKTIF"] : ["standby", "STANDBY"];
+function ispHealth(i) {
+  if (i.health) return i.health;
+  if (!i.running || i.disabled) return "down";
+  return i.default_active ? "active" : "standby";
+}
+function ispLabel(i) {
+  if (i.health_label) return i.health_label;
+  return { active: "JALUR AKTIF", standby: "STANDBY", down: "DOWN", degraded: "TERDEGRADASI" }[ispHealth(i)] || "UNKNOWN";
+}
+function latencyClass(ping) {
+  const avg = ping && ping.avg_ms;
+  if (avg == null) return "lat-bad";
+  if (avg < 10) return "lat-good";
+  if (avg < 50) return "lat-warn";
+  return "lat-bad";
+}
+function renderIspIndicators(isps, ok) {
+  const el = $("#isp-indicators"); if (!el) return;
+  if (!ok || !isps || !isps.length) {
+    el.innerHTML = '<span class="isp-pill isp-unknown" title="Monitoring ISP belum aktif"><span class="isp-pill-dot"></span>ISP ?</span>';
+    return;
+  }
+  el.innerHTML = isps.map((i) => {
+    const h = ispHealth(i);
+    const lat = i.ping && i.ping.avg_ms;
+    const tip = `${i.name}: ${ispLabel(i)}${lat != null ? ` · ${lat} ms` : ""}`;
+    return `<span class="isp-pill isp-${h}" title="${esc(tip)}"><span class="isp-pill-dot"></span>${esc(i.name)} · ${esc(ispLabel(i))}</span>`;
+  }).join("");
+}
+function sparkSvg(values, color) {
+  const vals = (values || []).filter((v) => v != null);
+  const w = 120, h = 36;
+  if (vals.length < 2) return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true"><line x1="0" y1="${h - 2}" x2="${w}" y2="${h - 2}" stroke="${color}" stroke-width="1.5" opacity=".5"/></svg>`;
+  const max = Math.max(...vals, 1);
+  const pts = vals.map((v, idx) => [(idx / (vals.length - 1)) * w, h - 2 - (v / max) * (h - 6)]);
+  const line = pts.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+  return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true"><polygon points="0,${h} ${line} ${w},${h}" fill="${color}" opacity="0.22"/><polyline points="${line}" fill="none" stroke="${color}" stroke-width="1.8"/></svg>`;
+}
+function barsSvg(values, color) {
+  const vals = (values || []).filter((v) => v != null);
+  const w = 120, h = 36;
+  if (!vals.length) return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true"><line x1="0" y1="${h - 2}" x2="${w}" y2="${h - 2}" stroke="${color}" stroke-width="1.5" opacity=".5"/></svg>`;
+  const max = Math.max(...vals, 1);
+  const slot = w / vals.length;
+  const rects = vals.map((v, idx) => {
+    const bh = Math.max(2, (v / max) * (h - 6));
+    return `<rect x="${(idx * slot + slot * 0.2).toFixed(1)}" y="${(h - 2 - bh).toFixed(1)}" width="${(slot * 0.6).toFixed(1)}" height="${bh.toFixed(1)}" rx="1" fill="${color}"/>`;
+  }).join("");
+  return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true">${rects}</svg>`;
+}
+function fmtBps(bps) { return bps == null ? "—" : fmtRate(bps / 8); }
+function formatUptime(raw) {
+  if (!raw) return "—";
+  const parts = [];
+  const take = (re, suffix) => { const mm = [...String(raw).matchAll(re)]; if (mm.length) parts.push(mm[0][1] + suffix); };
+  take(/(\d+)d/g, "d"); take(/(\d+)h/g, "h"); take(/(\d+)m/g, "m"); take(/(\d+)s/g, "s");
+  return parts.length ? parts.join(" ") : String(raw);
+}
+function ispCard(i, totalTraffic = 0) {
+  const health = ispHealth(i);
+  const kind = i.kind || "wan";
+  const isLan = kind === "lan";
+  const badge = { active: "⌃ Aktif", degraded: "⚠ Terdegradasi", standby: "Standby", down: "✕ Down" }[health] || esc(ispLabel(i));
   const ping = i.ping || {};
   const lat = ping.avg_ms != null ? `${ping.avg_ms} ms` : (ping.error ? "ping gagal" : "—");
-  const loss = ping.loss_pct != null ? ` <small>(loss ${ping.loss_pct}%)</small>` : "";
-  return `<div class="isp-card isp-${state[0]}">
-    <div class="isp-head"><span class="isp-dot"></span><b>${esc(i.name)}</b><span class="isp-badge">${state[1]}</span></div>
-    ${i.comment ? `<div class="isp-comment">${esc(i.comment)}</div>` : ""}
-    <dl class="isp-facts">
-      <div><dt>GATEWAY</dt><dd>${esc(i.gateway || "—")}</dd></div>
-      <div><dt>LATENCY KE GATEWAY</dt><dd>${esc(lat)}${loss}</dd></div>
-      <div><dt>RX (MASUK KE ROUTER)</dt><dd>${fmtBytes(i.rx_bytes || 0)}</dd></div>
-      <div><dt>TX (KELUAR DARI ROUTER)</dt><dd>${fmtBytes(i.tx_bytes || 0)}</dd></div>
+  const lossCls = ping.loss_pct != null && ping.loss_pct >= 20 ? "lat-bad" : (ping.loss_pct > 0 ? "lat-warn" : "lat-good");
+  const loss = ping.loss_pct != null ? ` <small class="${lossCls}">(loss ${ping.loss_pct}%)</small>` : "";
+  const hist = i.history || [];
+  const totalBytes = (i.rx_bytes || 0) + (i.tx_bytes || 0);
+  const share = totalTraffic > 0 ? Math.round((totalBytes / totalTraffic) * 100) : 0;
+  const route = i.routing_table || (isLan ? "LAN" : "main");
+  const routeLabel = route === "main" ? "Main" : route;
+  const connLabel = health === "down" ? "Disconnected" : health === "standby" ? "Standby" : "Connected";
+  return `<div class="isp-card isp-${health}">
+    <div class="isp-head">
+      <span class="isp-avatar ${isLan ? "avatar-lan" : "avatar-wan"}">${isLan ? '<span class="isp-avatar-dot"></span>' : "🌐"}</span>
+      <div><div class="isp-name">${esc(i.name)}</div>
+      <div class="isp-sub">${esc(isLan ? "Interface Lokal (LAN)" : "Interface Internet (Publik)")}</div></div>
+      <span class="isp-badge">${badge}</span>
+    </div>
+    <div class="isp-metrics">
+      <div class="isp-metric"><div class="isp-metric-label"><span class="isp-metric-icon ic-down">↓</span>Download</div><div class="isp-metric-value">${fmtBps(i.rx_bps)}</div>${sparkSvg(hist.map((p) => p.rx_bps), "#38BDF8")}</div>
+      <div class="isp-metric"><div class="isp-metric-label"><span class="isp-metric-icon ic-up">↑</span>Upload</div><div class="isp-metric-value">${fmtBps(i.tx_bps)}</div>${sparkSvg(hist.map((p) => p.tx_bps), "#C084FC")}</div>
+      <div class="isp-metric"><div class="isp-metric-label"><span class="isp-metric-icon ic-total">◷</span>Traffic (Total)</div><div class="isp-metric-value">${fmtBytes(totalBytes)}</div>${barsSvg(hist.map((p) => p.total), "#2DD4BF")}</div>
+    </div>
+    <dl class="isp-meta">
+      <div><dt>IP Address</dt><dd>${esc((i.addresses || [])[0] || "—")}</dd></div>
+      <div><dt>Routing Table</dt><dd><span class="isp-route-badge${isLan ? " route-lan" : ""}">${esc(routeLabel)}</span></dd></div>
+      <div><dt>Gateway</dt><dd>${esc(i.gateway || "—")}</dd></div>
+      <div><dt>Uptime</dt><dd>${esc(formatUptime(i.uptime))}</dd></div>
+      ${isLan ? "" : `<div><dt>Latency ke Gateway</dt><dd><span class="${latencyClass(ping)}">${esc(lat)}</span>${loss}</dd></div>`}
     </dl>
-    <div class="isp-addrs">${esc((i.addresses || []).join(" · "))}</div>
+    <div class="isp-util-row"><div class="isp-util"><span class="isp-util-fill" style="width:${share}%"></span></div><span class="isp-conn isp-conn-${health}"><span class="isp-conn-dot"></span>${connLabel}</span></div>
   </div>`;
 }
 async function refreshIsp(force = false) {
@@ -210,16 +289,23 @@ async function refreshIsp(force = false) {
   try {
     const r = await api("/api/isp" + (force ? "?force=1" : ""));
     if (!r.ok) {
+      state.ispActive = [];
+      renderIspIndicators([], false);
       el.innerHTML = `<p class="muted">Monitoring ISP belum aktif — ${esc(r.error || "router belum dikonfigurasi")}. Capture TZSP tetap berjalan seperti biasa.</p>`;
       return;
     }
+    state.ispActive = (r.isps || []).filter((i) => i.default_active).map((i) => i.name);
+    renderIspIndicators(r.isps, true);
+    const totalTraffic = (r.isps || []).reduce((s, i) => s + (i.rx_bytes || 0) + (i.tx_bytes || 0), 0);
     const cards = r.isps.length
-      ? `<div class="isp-grid">${r.isps.map(ispCard).join("")}</div>`
+      ? `<div class="isp-grid">${r.isps.map((i) => ispCard(i, totalTraffic)).join("")}</div>`
       : '<p class="muted">Tidak ada interface WAN/ISP terdeteksi di router.</p>';
     const notes = (r.errors && r.errors.length)
       ? `<p class="muted" style="margin-top:8px">Catatan router: ${esc(r.errors.join(" · "))}</p>` : "";
     el.innerHTML = cards + notes;
   } catch (e) {
+    state.ispActive = [];
+    renderIspIndicators([], false);
     el.innerHTML = `<p class="muted">Gagal memuat status ISP: ${esc(e.message)}</p>`;
   }
 }
@@ -230,7 +316,7 @@ async function refreshDevices() {
   state.devices = await api("/api/devices").catch(() => state.devices);
   renderDevices();
 }
-function displayName(d) { return d.label || d.hostname || d.mac || "unknown host"; }
+function displayName(d) { return d.label || d.hostname || d.device_model || d.device_type || d.vendor || d.mac || "unknown host"; }
 function compareIp(a, b) { return String(a).localeCompare(String(b), undefined, { numeric: true }); }
 function sortDevices(list) {
   const byIp = (a, b) => compareIp(a.ip, b.ip);
@@ -246,7 +332,8 @@ function sortDevices(list) {
 }
 function renderDevices() {
   const f = $("#asset-filter").value.trim().toLowerCase();
-  const list = state.devices.filter((d) => !f || d.ip.includes(f) || (d.label || "").toLowerCase().includes(f) || (d.hostname || "").toLowerCase().includes(f));
+  const hay = (d) => [d.ip, d.label, d.hostname, d.vendor, d.os_guess, d.device_type, d.device_model, (d.services || []).join(" "), d.user_agent].join(" ").toLowerCase();
+  const list = state.devices.filter((d) => !f || hay(d).includes(f));
   $("#asset-count").textContent = state.devices.length;
   $("#asset-list").innerHTML = sortDevices(list).map((d) => `
     <li data-ip="${esc(d.ip)}" class="${d.ip === state.target ? "sel" : ""}">
@@ -317,6 +404,25 @@ function renderDetail() {
   $("#d-first").textContent = fmtDate(d.first_seen);
   $("#d-last").textContent = fmtDate(d.last_seen);
   $("#d-status").innerHTML = d.online ? '<span class="st-on">● ONLINE</span>' : '<span class="st-off">○ IDLE</span>';
+  $("#d-vendor").textContent = d.vendor || "—";
+  $("#d-os").textContent = d.os_guess ? `${d.os_guess}${d.os_confidence ? ` (${d.os_confidence}%)` : ""}` : "—";
+  $("#d-model").textContent = d.device_model || d.device_type || "—";
+  const wifi = d.wifi;
+  $("#d-wifi").textContent = wifi ? [wifi.signal_strength, wifi.band,
+    wifi.rx_rate ? `RX ${wifi.rx_rate}` : null, wifi.tx_rate ? `TX ${wifi.tx_rate}` : null,
+    wifi.interface].filter(Boolean).join(" · ") || "terdeteksi" : "— (kabel/tidak terdeteksi)";
+  const intel = [];
+  if (d.services && d.services.length) intel.push("Layanan: " + d.services.join(", "));
+  if (d.mdns_names && d.mdns_names.length) intel.push("mDNS: " + d.mdns_names.join(", "));
+  if (d.ssdp_server) intel.push("SSDP: " + d.ssdp_server);
+  if (d.user_agent) intel.push("UA: " + d.user_agent);
+  if (d.dhcp_vendor_class) intel.push("DHCP: " + d.dhcp_vendor_class);
+  if (d.tcp_fingerprint) intel.push("TCP: " + d.tcp_fingerprint);
+  if (d.tls_fingerprint) intel.push(d.tls_fingerprint);
+  if (d.sources && d.sources.length) intel.push("Sumber: " + d.sources.join(", "));
+  const intelEl = $("#d-intel");
+  intelEl.textContent = intel.join(" · ");
+  intelEl.title = intel.join("\n");
   $("#t-down").textContent = fmtBytes(d.bytes_down);
   $("#t-up").textContent = fmtBytes(d.bytes_up);
   $("#t-rate").textContent = `${fmtRate(d.rate_down)} / ${fmtRate(d.rate_up)}`;

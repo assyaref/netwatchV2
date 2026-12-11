@@ -8,6 +8,7 @@ from collections import deque
 from dataclasses import dataclass, field
 
 from . import labels as _ip_labels
+from .oui import normalize_mac, vendor_for_mac
 
 SERIES_SECONDS = 180  # bandwidth history window shown in the chart
 MAX_DOMAINS = 2000
@@ -58,6 +59,28 @@ class Device:
         self.conns: dict[tuple, ConnStat] = {}
         self.dns_map: dict[str, str] = {}  # remote ip -> domain
         self.protocols: dict[str, int] = {}
+        # Passive device intelligence (fingerprint.py / router inventory):
+        self.vendor: str | None = None
+        self.os_guess: str | None = None
+        self.os_confidence: int = 0
+        self.device_type: str | None = None
+        self.device_model: str | None = None
+        self._type_strength: int = 0
+        self.user_agent: str | None = None
+        self.http_server: str | None = None
+        self.dhcp_vendor_class: str | None = None
+        self.dhcp_params: list | None = None
+        self.dhcp_fingerprint: str | None = None
+        self.tcp_fingerprint: str | None = None
+        self.tls_fingerprint: str | None = None
+        self.mdns_names: list[str] = []
+        self.services: list[str] = []
+        self.ssdp_server: str | None = None
+        self.wifi: dict | None = None
+        self.router: dict | None = None
+        self.sources: list[str] = []
+        self.evidence: list[str] = []
+        self.info_updated_at: float | None = None
 
     def _bucket(self, ts: float) -> list:
         sec = int(ts)
@@ -81,6 +104,8 @@ class Store:
         # ip -> [bytes_up, bytes_down, packets]; (ip, domain) -> [hits, bytes]
         self._pending_traffic: dict[str, list] = {}
         self._pending_domains: dict[tuple, list] = {}
+        self._pending_info: dict[str, dict] = {}
+        self._seed_info: dict[str, dict] = {}
 
     def reset(self, subnets: list[str] | None = None, clear: bool = True) -> None:
         with self.lock:
@@ -92,6 +117,8 @@ class Store:
                 self.packets_total = 0
                 self._pending_traffic.clear()
                 self._pending_domains.clear()
+                self._pending_info.clear()
+                self._seed_info.clear()
 
     def drain_deltas(self) -> tuple[list, list]:
         """Atomically take accumulated history deltas since the last drain."""
@@ -110,13 +137,171 @@ class Store:
             return False
         return any(addr in n for n in self.subnets)
 
-    def _dev(self, ip: str) -> Device:
+    def _dev(self, ip: str, first_seen: float | None = None,
+             last_seen: float | None = None) -> Device:
         d = self.devices.get(ip)
         if d is None:
             d = Device(ip)
+            if first_seen is not None:
+                d.first_seen = first_seen
+            if last_seen is not None:
+                d.last_seen = last_seen
             self.devices[ip] = d
+            seed = self._seed_info.get(ip)
+            if seed:
+                self._apply_snapshot(d, seed)
             self._event(ip, "device", f"New device detected on network: {ip}")
         return d
+
+    # ---- device intelligence (passive fingerprint + router inventory) ----
+    _SOURCE_STRENGTH = {"user-agent": 90, "dhcp": 85, "mikrotik": 80,
+                        "mdns": 70, "ssdp": 70, "tcp-fingerprint": 60,
+                        "tls-fingerprint": 30, "reverse-dns": 50, "history": 40}
+
+    def _snapshot(self, d: Device) -> dict:
+        return {
+            "mac": d.mac, "hostname": d.hostname, "vendor": d.vendor,
+            "os_guess": d.os_guess, "os_confidence": d.os_confidence,
+            "device_type": d.device_type, "device_model": d.device_model,
+            "type_strength": d._type_strength,
+            "user_agent": d.user_agent, "http_server": d.http_server,
+            "dhcp_vendor_class": d.dhcp_vendor_class, "dhcp_params": d.dhcp_params,
+            "dhcp_fingerprint": d.dhcp_fingerprint,
+            "tcp_fingerprint": d.tcp_fingerprint, "tls_fingerprint": d.tls_fingerprint,
+            "mdns_names": list(d.mdns_names), "services": list(d.services),
+            "ssdp_server": d.ssdp_server,
+            "wifi": dict(d.wifi) if d.wifi else None,
+            "router": dict(d.router) if d.router else None,
+            "sources": list(d.sources), "evidence": list(d.evidence),
+            "info_updated_at": d.info_updated_at,
+        }
+
+    def _apply_snapshot(self, d: Device, snap: dict) -> None:
+        for key in ("mac", "hostname", "vendor", "os_guess", "device_type",
+                    "device_model", "user_agent", "http_server", "dhcp_vendor_class",
+                    "dhcp_params", "dhcp_fingerprint", "tcp_fingerprint",
+                    "tls_fingerprint", "ssdp_server", "info_updated_at"):
+            v = snap.get(key)
+            if v:
+                setattr(d, key, v)
+        if snap.get("os_confidence"):
+            d.os_confidence = int(snap["os_confidence"])
+        if snap.get("type_strength"):
+            d._type_strength = int(snap["type_strength"])
+        for key in ("mdns_names", "services", "sources", "evidence"):
+            for item in snap.get(key) or []:
+                if item and item not in getattr(d, key):
+                    getattr(d, key).append(item)
+        if isinstance(snap.get("wifi"), dict) and snap["wifi"]:
+            d.wifi = {**(d.wifi or {}), **snap["wifi"]}
+        if isinstance(snap.get("router"), dict) and snap["router"]:
+            d.router = {**(d.router or {}), **snap["router"]}
+
+    def _mark_info_dirty(self, d: Device) -> None:
+        d.info_updated_at = _now()
+        self._pending_info[d.ip] = self._snapshot(d)
+
+    def seed_device_info(self, ip: str, info: dict) -> None:
+        """Remember persisted info for an IP; applied now or on first sight."""
+        if not ip or not isinstance(info, dict):
+            return
+        with self.lock:
+            self._seed_info[ip] = dict(info)
+            d = self.devices.get(ip)
+            if d is not None:
+                self._apply_snapshot(d, info)
+
+    def drain_device_info(self) -> list[dict]:
+        with self.lock:
+            out = [{"ip": ip, **snap} for ip, snap in self._pending_info.items()]
+            self._pending_info = {}
+            return out
+
+    def set_device_info(self, ip: str, *, mac=None, hostname=None, vendor=None,
+                        os_guess=None, os_confidence=0, device_type=None,
+                        device_model=None, user_agent=None, http_server=None,
+                        dhcp_vendor_class=None, dhcp_params=None,
+                        dhcp_fingerprint=None, tcp_fingerprint=None,
+                        tls_fingerprint=None, mdns_name=None, mdns_names=None,
+                        service=None, services=None, ssdp_server=None,
+                        wifi=None, router=None, source=None, evidence=None,
+                        first_seen=None, last_seen=None) -> None:
+        """Merge passive/router observations into a device's intelligence fields."""
+        if not ip:
+            return
+        with self.lock:
+            d = self._dev(ip, first_seen=first_seen, last_seen=last_seen)
+            changed = False
+            strength = self._SOURCE_STRENGTH.get(str(source or ""), 50)
+
+            def setf(field, value):
+                nonlocal changed
+                if value and getattr(d, field) != value:
+                    setattr(d, field, value)
+                    changed = True
+
+            norm_mac = normalize_mac(mac)
+            if norm_mac and norm_mac != d.mac:
+                d.mac = norm_mac
+                changed = True
+                setf("vendor", vendor_for_mac(norm_mac))
+            if hostname and hostname != d.hostname:
+                d.hostname = hostname
+                self._event(ip, "device", f"Hostname identified: {hostname}")
+                changed = True
+            setf("vendor", vendor)
+            if not d.vendor and d.mac:
+                setf("vendor", vendor_for_mac(d.mac))
+            if os_guess:
+                conf = int(os_confidence or 0)
+                if conf >= d.os_confidence or not d.os_guess:
+                    if d.os_guess != os_guess or d.os_confidence != conf:
+                        d.os_guess, d.os_confidence = os_guess, conf
+                        changed = True
+            if device_type and strength >= d._type_strength:
+                if d.device_type != device_type:
+                    d.device_type = device_type
+                    changed = True
+                d._type_strength = max(d._type_strength, strength)
+            if device_model and (strength >= d._type_strength or not d.device_model):
+                setf("device_model", device_model)
+            setf("user_agent", user_agent)
+            setf("http_server", http_server)
+            setf("dhcp_vendor_class", dhcp_vendor_class)
+            if dhcp_params and d.dhcp_params != list(dhcp_params):
+                d.dhcp_params = list(dhcp_params)
+                changed = True
+            setf("dhcp_fingerprint", dhcp_fingerprint)
+            setf("tcp_fingerprint", tcp_fingerprint)
+            setf("tls_fingerprint", tls_fingerprint)
+            setf("ssdp_server", ssdp_server)
+            for lst, vals in ((d.mdns_names, [mdns_name, *(mdns_names or [])]),
+                              (d.services, [service, *(services or [])])):
+                for v in vals or []:
+                    if v and v not in lst:
+                        lst.append(v)
+                        changed = True
+            if isinstance(wifi, dict) and wifi:
+                merged = {**(d.wifi or {}), **{k: v for k, v in wifi.items() if v is not None}}
+                if merged != d.wifi:
+                    d.wifi = merged
+                    changed = True
+            if isinstance(router, dict) and router:
+                merged_r = {**(d.router or {}), **{k: v for k, v in router.items() if v is not None}}
+                if merged_r != d.router:
+                    d.router = merged_r
+                    changed = True
+            if source and source not in d.sources:
+                d.sources.append(source)
+                changed = True
+            ev_list = [evidence] if isinstance(evidence, str) else list(evidence or [])
+            for ev in ev_list:
+                if ev and ev not in d.evidence:
+                    d.evidence.append(str(ev)[:200])
+                    changed = True
+            d.evidence = d.evidence[-20:]
+            if changed:
+                self._mark_info_dirty(d)
 
     def _event(self, ip: str, kind: str, msg: str) -> None:
         self._event_id += 1
@@ -132,8 +317,14 @@ class Store:
             ts = _now()
             d.last_seen = ts
             d.packets += 1
-            if mac and mac != "00:00:00:00:00:00" and d.mac != mac:
-                d.mac = mac
+            norm_mac = normalize_mac(mac)
+            mac_changed = bool(norm_mac and d.mac != norm_mac)
+            if mac_changed:
+                d.mac = norm_mac
+                vend = vendor_for_mac(norm_mac)
+                if vend and vend != d.vendor:
+                    d.vendor = vend
+                    mac_changed = True
             b = d._bucket(ts)
             if direction == "up":
                 d.bytes_up += nbytes
@@ -167,6 +358,8 @@ class Store:
                 d.domains[dom].bytes += nbytes
                 dp = self._pending_domains.setdefault((local_ip, dom), [0, 0])
                 dp[1] += nbytes
+            if mac_changed:
+                self._mark_info_dirty(d)
 
     def add_domain(self, local_ip: str, domain: str, source: str, path: str | None = None,
                    remote_ip: str | None = None) -> None:
@@ -209,6 +402,7 @@ class Store:
             if hostname and d.hostname != hostname:
                 d.hostname = hostname
                 self._event(ip, "device", f"Hostname identified: {hostname}")
+                self._mark_info_dirty(d)
 
     # ---- queries -------------------------------------------------------
     def _rate(self, d: Device, window: int = 5) -> tuple[float, float]:
@@ -222,6 +416,18 @@ class Store:
         return {
             "ip": d.ip, "mac": d.mac, "hostname": d.hostname,
             "label": _ip_labels.get_label(d.ip),
+            "vendor": d.vendor, "os_guess": d.os_guess,
+            "os_confidence": d.os_confidence,
+            "device_type": d.device_type, "device_model": d.device_model,
+            "user_agent": d.user_agent, "http_server": d.http_server,
+            "dhcp_vendor_class": d.dhcp_vendor_class, "dhcp_params": d.dhcp_params,
+            "dhcp_fingerprint": d.dhcp_fingerprint,
+            "tcp_fingerprint": d.tcp_fingerprint, "tls_fingerprint": d.tls_fingerprint,
+            "mdns_names": list(d.mdns_names), "services": list(d.services),
+            "ssdp_server": d.ssdp_server, "wifi": dict(d.wifi) if d.wifi else None,
+            "router": dict(d.router) if d.router else None,
+            "sources": list(d.sources), "evidence": list(d.evidence),
+            "info_updated_at": d.info_updated_at,
             "first_seen": d.first_seen, "last_seen": d.last_seen,
             "bytes_up": d.bytes_up, "bytes_down": d.bytes_down, "packets": d.packets,
             "rate_up": up, "rate_down": down, "domains": len(d.domains),

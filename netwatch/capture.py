@@ -6,6 +6,8 @@ What can be seen from passive capture:
   * TLS SNI (the hostname of every HTTPS connection, even though content is encrypted)
   * plain HTTP Host + path (full URL, only for unencrypted http://)
   * DHCP hostnames and MAC addresses
+  * passive device fingerprinting: MAC vendor (OUI), OS/device guesses from
+    TCP SYN shape, DHCP options and HTTP User-Agent, mDNS/SSDP services
 HTTPS page content and full HTTPS URLs are encrypted and are NOT visible.
 """
 from __future__ import annotations
@@ -16,6 +18,8 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+from . import fingerprint as _fp
+from .oui import normalize_mac
 from .store import Store
 
 HTTP_METHODS = (b"GET ", b"POST ", b"PUT ", b"HEAD ", b"DELETE ", b"PATCH ", b"OPTIONS ")
@@ -195,6 +199,133 @@ class Capture:
 
         self._resolver.submit(job)
 
+    @staticmethod
+    def _dns_items(section):
+        """Yield DNS question/RR items from a possibly chained section."""
+        cur = section
+        while cur is not None and (hasattr(cur, "qname") or hasattr(cur, "rrname")):
+            yield cur
+            cur = getattr(cur, "payload", None)
+
+    @staticmethod
+    def _dns_text(v) -> str:
+        if isinstance(v, (bytes, bytearray)):
+            return bytes(v).decode(errors="ignore")
+        return str(v or "")
+
+    def _observe_discovery(self, pkt, ip, smac) -> None:
+        """Passive DHCP/mDNS/SSDP observations, including broadcast packets
+        that the normal local-subnet traffic filter would otherwise skip."""
+        from scapy.layers.dhcp import BOOTP, DHCP
+        from scapy.layers.dns import DNS
+        from scapy.layers.inet import UDP
+        from scapy.packet import Raw
+
+        if UDP not in pkt:
+            return
+        sport, dport = pkt[UDP].sport, pkt[UDP].dport
+        ports = {sport, dport}
+
+        if DHCP in pkt and ports & {67, 68}:
+            opts = {}
+            for o in pkt[DHCP].options:
+                if isinstance(o, tuple) and len(o) >= 2:
+                    opts[str(o[0]).lower()] = o[1]
+            hostname = self._dns_text(opts.get("hostname")).strip() or None
+            mac = normalize_mac(pkt[BOOTP].chaddr) if BOOTP in pkt else None
+            device_ip = next(
+                (str(x) for x in (opts.get("requested_addr"),
+                                  pkt[BOOTP].ciaddr if BOOTP in pkt else None,
+                                  ip.src)
+                 if x and self.store.is_local(str(x))), None)
+            if device_ip:
+                cls = _fp.classify_dhcp(opts)
+                self.store.set_device_info(
+                    device_ip, mac=mac or smac, hostname=hostname, source="dhcp",
+                    os_guess=cls.get("os_guess"),
+                    os_confidence=cls.get("os_confidence", 0),
+                    device_type=cls.get("device_type"),
+                    dhcp_vendor_class=cls.get("dhcp_vendor_class"),
+                    dhcp_params=cls.get("dhcp_params"),
+                    dhcp_fingerprint=cls.get("dhcp_fingerprint"),
+                    evidence=cls.get("dhcp_fingerprint"))
+            return
+
+        if ports & {5353} and DNS in pkt:
+            self._observe_mdns(pkt, ip, smac)
+            return
+
+        if ports & {1900} and Raw in pkt:
+            if not self.store.is_local(ip.src):
+                return
+            info = _fp.parse_ssdp(bytes(pkt[Raw].load))
+            if info:
+                svc = info.get("service")
+                label = _fp.service_label(svc or "")
+                dtype = _fp.infer_device_type(None, None, [svc, label] if svc else [])
+                self.store.set_device_info(
+                    ip.src, mac=smac, source="ssdp",
+                    http_server=info.get("server"), ssdp_server=info.get("server"),
+                    service=svc, services=[label] if label else [],
+                    device_type=dtype, evidence=info.get("location"))
+            return
+
+    def _observe_mdns(self, pkt, ip, smac) -> None:
+        from scapy.layers.dns import DNS
+
+        dns = pkt[DNS]
+        services: list[str] = []
+        names: list[str] = []
+        model = None
+        addr_map: dict[str, str] = {}
+        items = []
+        for section in (dns.qd, dns.an, dns.ns, dns.ar):
+            try:
+                items.extend(self._dns_items(section))
+            except Exception:
+                pass
+        for rr in items:
+            rrname = self._dns_text(getattr(rr, "rrname", b"")).strip(".").lower()
+            qname = self._dns_text(getattr(rr, "qname", b"")).strip(".").lower()
+            name = rrname or qname
+            rtype = getattr(rr, "type", getattr(rr, "qtype", None))
+            rdata = getattr(rr, "rdata", None)
+            if name.startswith("_") and name not in services:
+                services.append(name)
+            if rtype == 1 and name and rdata:  # A
+                addr_map[name] = str(rdata)
+            elif rtype == 12 and rdata:  # PTR target host
+                target = self._dns_text(rdata).strip(".")
+                if target and target not in names:
+                    names.append(target)
+            elif rtype == 16:  # TXT
+                values = rdata if isinstance(rdata, (list, tuple)) else [rdata]
+                for v in values or []:
+                    text = self._dns_text(v)
+                    if "=" in text:
+                        k, _, val = text.partition("=")
+                        if k.strip().lower() in ("model", "ty") and val.strip():
+                            model = model or val.strip()[:120]
+
+        labels = [lbl for lbl in (_fp.service_label(s) for s in services) if lbl]
+        dtype = _fp.infer_device_type(None, None, services + labels, model)
+        handled: set[str] = set()
+        for host_name, addr in addr_map.items():
+            if not self.store.is_local(addr):
+                continue
+            handled.add(addr)
+            self.store.set_device_info(
+                addr, mac=smac if addr == ip.src else None, source="mdns",
+                hostname=host_name.split(".")[0] or None,
+                mdns_name=host_name, services=services + labels,
+                device_model=model, device_type=dtype, evidence=host_name)
+        if self.store.is_local(ip.src) and ip.src not in handled:
+            self.store.set_device_info(
+                ip.src, mac=smac, source="mdns",
+                mdns_names=names, services=services + labels,
+                device_model=model, device_type=dtype,
+                evidence=names[0] if names else (services[0] if services else None))
+
     def _handle(self, pkt, tzsp: bool = False) -> None:
         from scapy.layers.dhcp import DHCP
         from scapy.layers.dns import DNS, DNSRR
@@ -210,6 +341,19 @@ class Capture:
         ip = pkt[IP]
         src, dst, length = ip.src, ip.dst, int(ip.len or len(ip))
         src_local, dst_local = self.store.is_local(src), self.store.is_local(dst)
+        smac = pkt[Ether].src if Ether in pkt else None
+        dmac = pkt[Ether].dst if Ether in pkt else None
+        # MikroTik sends all-zero MACs when sniffing interfaces without L2 info.
+        if smac == "00:00:00:00:00:00":
+            smac = None
+        if dmac == "00:00:00:00:00:00":
+            dmac = None
+        # Passive fingerprinting first: DHCP/mDNS/SSDP broadcasts must be
+        # observed even when neither endpoint is a local unicast address.
+        try:
+            self._observe_discovery(pkt, ip, smac)
+        except Exception:
+            pass
         if not tzsp and not (src_local or dst_local):
             return
         with self._lock:
@@ -227,13 +371,7 @@ class Capture:
             proto, sport, dport = "UDP", pkt[UDP].sport, pkt[UDP].dport
             payload = bytes(pkt[UDP].payload)
 
-        smac = pkt[Ether].src if Ether in pkt else None
-        dmac = pkt[Ether].dst if Ether in pkt else None
-        # MikroTik sends all-zero MACs when sniffing interfaces without L2 info.
-        if smac == "00:00:00:00:00:00":
-            smac = None
-        if dmac == "00:00:00:00:00:00":
-            dmac = None
+        # smac/dmac extracted above (before the local-subnet filter)
 
         if src_local:
             # When capturing on the gateway, src MAC of outbound packets is the device itself.
@@ -242,6 +380,22 @@ class Capture:
         if dst_local:
             self.store.add_traffic(dst, "down", length, src, sport, proto, dmac)
             self._reverse_dns(dst)
+
+        # ---- TCP SYN OS fingerprint (outbound SYNs from local devices) ---
+        if src_local and TCP in pkt:
+            try:
+                flags = int(pkt[TCP].flags)
+                if flags & 0x02 and not flags & 0x10:  # SYN set, ACK clear
+                    cls = _fp.classify_tcp_syn(ip.ttl, pkt[TCP].window, pkt[TCP].options)
+                    self.store.set_device_info(
+                        src, mac=smac, source="tcp-fingerprint",
+                        os_guess=cls.get("os_guess"),
+                        os_confidence=cls.get("os_confidence", 0),
+                        device_type=cls.get("device_type"),
+                        tcp_fingerprint=cls.get("tcp_fingerprint"),
+                        evidence=cls.get("tcp_fingerprint"))
+            except Exception:
+                pass
 
         # ---- DNS -------------------------------------------------------
         if DNS in pkt and (sport == 53 or dport == 53):
@@ -273,14 +427,39 @@ class Capture:
 
         if not payload or not src_local:
             return
-        # ---- TLS SNI ---------------------------------------------------
+        # ---- TLS SNI + ClientHello fingerprint ---------------------------
         if proto == "TCP" and payload[:1] == b"\x16":
+            tlsfp = _fp.parse_tls_fingerprint(payload)
+            if tlsfp:
+                try:
+                    self.store.set_device_info(src, mac=smac, source="tls-fingerprint",
+                                               tls_fingerprint=tlsfp, evidence=tlsfp)
+                except Exception:
+                    pass
             sni = parse_sni(payload)
             if sni:
                 self.store.add_domain(src, sni, "sni", remote_ip=dst)
                 return
         # ---- plain HTTP --------------------------------------------------
         if proto == "TCP":
+            headers = _fp.parse_http_headers(payload)
+            ua = headers.get("user_agent")
+            server = headers.get("server")
+            if ua or server:
+                try:
+                    cls = _fp.classify_user_agent(ua or "")
+                    dtype = cls.get("device_type") or _fp.infer_device_type(
+                        None, cls.get("os_guess"), [], cls.get("device_model"))
+                    self.store.set_device_info(
+                        src, mac=smac,
+                        source="user-agent" if ua else "http-server",
+                        user_agent=ua, http_server=server,
+                        os_guess=cls.get("os_guess"),
+                        os_confidence=cls.get("os_confidence", 0),
+                        device_type=dtype, device_model=cls.get("device_model"),
+                        evidence=ua or server)
+                except Exception:
+                    pass
             http = parse_http(payload)
             if http:
                 self.store.add_domain(src, http[0], "http", path=http[1], remote_ip=dst)

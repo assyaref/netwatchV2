@@ -49,6 +49,8 @@ class FakeRest:
             return self.routes
         if path == "tool/ping":
             return self.ping_map.get(body.get("address"), [])
+        if path == "system/resource":
+            return {"uptime": "12d18h24m10s", "board-name": "E50UG"}
         raise AssertionError(f"unexpected REST path {method} {path}")
 
     def find(self, method, suffix):
@@ -141,6 +143,8 @@ class TestRouterBlock(unittest.TestCase):
 class TestIspStatus(unittest.TestCase):
     def setUp(self):
         router._isp_cache.update(ts=0.0, data=None)
+        router._isp_prev.clear()
+        router._isp_hist.clear()
 
     def _fake(self):
         return FakeRest(
@@ -176,9 +180,11 @@ class TestIspStatus(unittest.TestCase):
             data = router.isp_status()
             self.assertTrue(data["ok"])
             self.assertEqual([i["name"] for i in data["isps"]],
-                             ["ether1-WAN", "ether2-INDIHOME"])  # ether4-LAN excluded
-            primary, secondary = data["isps"]
+                             ["ether1-WAN", "ether2-INDIHOME", "ether4-LAN"])
+            primary, secondary, lan = data["isps"]
             self.assertTrue(primary["default_active"])
+            self.assertEqual(primary["health"], "active")
+            self.assertEqual(secondary["health"], "standby")
             self.assertEqual(primary["gateway"], "103.131.238.65")
             self.assertEqual(primary["comment"], "INTERNET ISP HOSNET")
             self.assertEqual(primary["rx_bytes"], 123456789)
@@ -187,6 +193,14 @@ class TestIspStatus(unittest.TestCase):
             self.assertFalse(secondary["default_active"])
             self.assertEqual(secondary["gateway"], "192.168.100.1")
             self.assertEqual(secondary["ping"]["avg_ms"], 5.0)
+            self.assertEqual(primary["kind"], "wan")
+            self.assertEqual(primary["routing_table"], "main")
+            self.assertEqual(primary["uptime"], "12d18h24m10s")
+            self.assertIsNone(primary["rx_bps"])  # first sample: no delta yet
+            self.assertEqual(len(primary["history"]), 1)
+            self.assertEqual(lan["kind"], "lan")
+            self.assertEqual(lan["health"], "active")  # running LAN is shown Aktif
+            self.assertEqual(lan["routing_table"], "LAN")
             for _m, _p, body, _q in fake.find("POST", "tool/ping"):
                 self.assertEqual(set(body.keys()), {"address", "count"})  # minimal body only
             calls_after_first = len(fake.calls)
@@ -206,6 +220,20 @@ class TestIspStatus(unittest.TestCase):
         # WANs synthesized from default routes still show with active gateway
         self.assertEqual({i["name"] for i in data["isps"]}, {"ether1-WAN", "ether2-INDIHOME"})
 
+    def test_health_degraded_and_down(self):
+        # active route but 100% ping loss -> degraded, not active
+        fake = self._fake()
+        fake.ping_map["103.131.238.65"] = [{"loss": "100"}]
+        with mock.patch.object(router, "_rest", fake):
+            data = router.isp_status(force=True)
+        self.assertEqual(data["isps"][0]["health"], "degraded")
+        # interface not running -> down regardless of route/ping
+        fake2 = self._fake()
+        fake2.interfaces[0]["running"] = "false"
+        with mock.patch.object(router, "_rest", fake2):
+            data2 = router.isp_status(force=True)
+        self.assertEqual(data2["isps"][0]["health"], "down")
+
     def test_duration_parsing(self):
         self.assertAlmostEqual(router._duration_ms("1s2ms3us"), 1002.003, places=3)
         self.assertAlmostEqual(router._duration_ms("10ms"), 10.0)
@@ -217,6 +245,57 @@ class TestIspStatus(unittest.TestCase):
             data = router.isp_status(force=True)
         self.assertFalse(data["ok"])
         self.assertEqual(data["isps"], [])
+
+
+class TestDeviceInventory(unittest.TestCase):
+    def setUp(self):
+        router._inv_cache.update(ts=0.0, data=None)
+
+    def test_merges_lease_arp_and_wireless_by_mac(self):
+        calls = []
+
+        def fake_rest(method, path, body=None, query=None):
+            calls.append((method, path))
+            if path == "ip/dhcp-server/lease":
+                return [{"address": "192.168.65.18", "mac-address": "3C:07:54:11:22:33",
+                         "host-name": "iphone-budi", "last-seen": "5m", "status": "bound",
+                         "server": "dhcp1", "actual-interface": "ether4-LAN"}]
+            if path == "ip/arp":
+                return [{"address": "192.168.65.18", "mac-address": "3C:07:54:11:22:33",
+                         "interface": "ether4-LAN", "dynamic": "true"},
+                        {"address": "192.168.65.20", "mac-address": "00:11:22:33:44:55",
+                         "interface": "ether4-LAN", "dynamic": "false"}]
+            if path == "interface/wireless/registration-table":
+                return [{"mac-address": "3C:07:54:11:22:33", "interface": "wlan1",
+                         "signal-strength": "-52dBm", "frequency": "5180",
+                         "tx-rate": "150Mbps", "rx-rate": "72Mbps", "last-activity": "30s"}]
+            raise AssertionError(f"unexpected {method} {path}")
+
+        with mock.patch.object(router, "_rest", fake_rest):
+            data = router.device_inventory()
+            self.assertTrue(data["ok"])
+            self.assertEqual([d["ip"] for d in data["devices"]], ["192.168.65.18", "192.168.65.20"])
+            dev = data["devices"][0]
+            self.assertEqual(dev["hostname"], "iphone-budi")
+            self.assertEqual(dev["router"]["dhcp_status"], "bound")
+            self.assertEqual(dev["router"]["arp_interface"], "ether4-LAN")
+            self.assertEqual(dev["wifi"]["band"], "5 GHz")
+            self.assertEqual(dev["wifi"]["signal_dbm"], -52)
+            self.assertIsNone(data["devices"][1]["wifi"])
+            # all reads use menu paths, never GET .../print
+            self.assertTrue(all(not p.endswith("/print") for _m, p in calls))
+            calls_after = len(calls)
+            router.device_inventory()  # cached
+            self.assertEqual(len(calls), calls_after)
+
+    def test_all_sections_fail(self):
+        def fake_rest(method, path, body=None, query=None):
+            raise router.RouterError("router HTTP 401: Unauthorized")
+
+        with mock.patch.object(router, "_rest", fake_rest):
+            data = router.device_inventory(force=True)
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["devices"], [])
 
 
 class TestBaseUrl(unittest.TestCase):
