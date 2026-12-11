@@ -42,20 +42,30 @@ function toast(message, type = "info", opts = {}) {
   const box = $("#toasts");
   if (!box) return () => {};
   const meta = TOAST_META[type] || TOAST_META.info;
-  while (box.children.length >= 5) box.firstElementChild.remove();
+  const titleText = opts.title || meta.title;
+  // Dedupe: an identical visible toast is refreshed instead of stacking.
+  const key = `${type}|${titleText}|${message}`;
+  const existing = [...box.children].find((el) => el.dataset.key === key);
+  if (existing && existing._restart) { existing._restart(); return existing._dismiss; }
+  if (box.children.length >= 4) {
+    const first = box.firstElementChild;
+    if (first && first._dismiss) first._dismiss(); else if (first) first.remove();
+  }
   const el = document.createElement("div");
   el.className = `toast toast-${type}`;
+  el.dataset.key = key;
   el.setAttribute("role", type === "error" ? "alert" : "status");
+  el.tabIndex = -1;
   el.innerHTML = `<span class="toast-icon">${meta.icon}</span>
-    <div class="toast-body"><div class="toast-title">${esc(opts.title || meta.title)}</div>
+    <div class="toast-body"><div class="toast-title">${esc(titleText)}</div>
     <div class="toast-msg">${esc(message)}</div>
     ${opts.actionLabel ? `<button class="toast-action">${esc(opts.actionLabel)}</button>` : ""}</div>
     <button class="toast-close" aria-label="Tutup notifikasi">✕</button>
     <span class="toast-bar"></span>`;
   box.appendChild(el);
   const bar = el.querySelector(".toast-bar");
-  const duration = opts.timeout != null ? opts.timeout : (type === "error" ? 6500 : 4200);
-  if (duration > 0) bar.style.animationDuration = duration + "ms";
+  const duration = opts.sticky ? 0 : (opts.timeout != null ? opts.timeout : (type === "error" ? 8000 : 4200));
+  if (duration > 0) bar.style.animationDuration = duration + "ms"; else bar.style.display = "none";
   let remaining = duration, started = Date.now(), timer = null, gone = false;
   const dismiss = () => {
     if (gone) return; gone = true;
@@ -64,16 +74,35 @@ function toast(message, type = "info", opts = {}) {
     setTimeout(() => el.remove(), 230);
   };
   const arm = () => { started = Date.now(); bar.style.animationPlayState = "running"; timer = setTimeout(dismiss, remaining); };
+  const restart = () => {
+    if (gone || duration <= 0) return;
+    clearTimeout(timer);
+    remaining = duration;
+    bar.style.animation = "none"; void bar.offsetWidth; bar.style.animation = "";
+    arm();
+  };
+  el._dismiss = dismiss;
+  el._restart = duration > 0 ? restart : null;
   el.querySelector(".toast-close").addEventListener("click", dismiss);
   const actBtn = el.querySelector(".toast-action");
   if (actBtn) actBtn.addEventListener("click", () => { dismiss(); if (opts.onAction) opts.onAction(); });
   if (duration > 0) {
-    el.addEventListener("mouseenter", () => { clearTimeout(timer); remaining = Math.max(0, remaining - (Date.now() - started)); bar.style.animationPlayState = "paused"; });
-    el.addEventListener("mouseleave", () => { if (!gone) remaining > 0 ? arm() : dismiss(); });
+    const pause = () => { if (gone) return; clearTimeout(timer); remaining = Math.max(0, remaining - (Date.now() - started)); bar.style.animationPlayState = "paused"; };
+    const resume = () => { if (!gone) remaining > 0 ? arm() : dismiss(); };
+    el.addEventListener("mouseenter", pause);
+    el.addEventListener("mouseleave", resume);
+    el.addEventListener("focusin", pause);
+    el.addEventListener("focusout", resume);
     arm();
   }
   return dismiss;
 }
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  const box = $("#toasts");
+  const last = box && box.lastElementChild;
+  if (last && last._dismiss) last._dismiss();
+});
 const toastSuccess = (msg, title) => toast(msg, "success", { title });
 const toastError = (msg, title) => toast(msg, "error", { title });
 const toastWarning = (msg, title) => toast(msg, "warning", { title });
@@ -402,7 +431,8 @@ function renderDetail() {
   $("#d-ip").textContent = d.ip;
   // action bar
   let bar = $("#d-actions"); if (!bar) { bar = document.createElement("div"); bar.id="d-actions"; bar.style.marginTop="8px"; $("#dossier").appendChild(bar); }
-  bar.innerHTML = `<button onclick="renameTarget()">${d.label ? "✎ " + esc(d.label) + " (rename)" : "✎ Name this IP"}</button> <button onclick="blockTarget()">Block</button> <button onclick="unblockTarget()">Unblock</button>`;
+  const isBlockedNow = (state.blocked || []).some((b) => (b.address || "").split("/")[0] === d.ip);
+  bar.innerHTML = `<button onclick="renameTarget()">${d.label ? "✎ " + esc(d.label) + " (rename)" : "✎ Name this IP"}</button> <button onclick="blockTarget()"${isBlockedNow ? " disabled" : ""}>Block</button> <button onclick="unblockTarget()"${isBlockedNow ? "" : " disabled"}>Unblock</button>`;
   $("#d-host").textContent = d.label ? (d.hostname && d.hostname !== d.label ? `${d.label} (${d.hostname})` : d.label) : (d.hostname || "hostname unresolved");
   $("#d-mac").textContent = d.mac || "—";
   $("#d-first").textContent = fmtDate(d.first_seen);
@@ -720,27 +750,32 @@ async function refreshBlocked() {
 }
 async function blockTarget() {
   const ip = state.target; if (!ip) return;
+  if ((state.blocked || []).some((b) => (b.address || "").split("/")[0] === ip)) { toastWarning(`${ip} sudah terblokir`, "Block IP"); return; }
   if (!confirm(`Block IP ${ip} di MikroTik?`)) return;
   const raw = prompt("Block duration in minutes (0 = permanent, 60 = 1 hour):", "60");
   if (raw === null) return;
   const mins = parseInt(raw, 10);
   if (isNaN(mins) || mins < 0 || mins > 10080) { toastError("Durasi block tidak valid (0–10080 menit)", "Block IP"); return; }
+  const done = toast(`Memproses block ${ip} di MikroTik…`, "info", { sticky: true, title: "Block IP" });
   try {
     const r = await api("/api/block", { method: "POST", body: JSON.stringify({ ip, duration_minutes: mins }) });
-    if (r.ok) toastSuccess(`${ip} ${mins ? `diblokir selama ${mins} menit` : "diblokir permanen"}`, "Block IP");
+    done();
+    if (r.ok) toastSuccess(`${ip} ${r.already ? "sudah terblokir sebelumnya" : mins ? `diblokir selama ${mins} menit` : "diblokir permanen"}`, "Block IP");
     else toastError("Block failed: " + (r.error || "unknown error"), "Block IP");
-  } catch (err) { toastError("Block failed: " + err.message, "Block IP"); }
-  refreshBlocked(); refreshDetail(true);
+  } catch (err) { done(); toastError("Block failed: " + err.message, "Block IP"); }
+  await refreshBlocked(); await refreshDetail(true);
 }
 async function unblockTarget() {
   const ip = state.target; if (!ip) return;
-  if (!confirm(`Unblock IP ${ip} di MikroTik?`)) return;
+  if (!confirm(`Unblock IP ${ip} di MikroTik agar bisa internet kembali?`)) return;
+  const done = toast(`Memproses unblock ${ip} di MikroTik…`, "info", { sticky: true, title: "Unblock IP" });
   try {
     const r = await api("/api/block", { method: "POST", body: JSON.stringify({ ip, unblock: true }) });
-    if (r.ok) toastSuccess(`${ip} berhasil di-unblock dan kembali terhubung`, "Unblock IP");
-    else toastError("Unblock failed: " + (r.error || "unknown error"), "Unblock IP");
-  } catch (err) { toastError("Unblock failed: " + err.message, "Unblock IP"); }
-  refreshBlocked(); refreshDetail(true);
+    done();
+    if (r.ok) toastSuccess(r.already ? `${ip} memang sudah bebas — tidak ada entry block di router` : `${ip} berhasil di-unblock dan kembali terhubung`, "Unblock IP");
+    else toastError(`Unblock failed: ${r.error || "unknown error"} — perangkat masih terblokir, coba lagi atau cek audit log.`, "Unblock IP");
+  } catch (err) { done(); toastError("Unblock failed: " + err.message, "Unblock IP"); }
+  await refreshBlocked(); await refreshDetail(true);
 }
 
 /* ---------------- alerts settings + audit log ---------------- */

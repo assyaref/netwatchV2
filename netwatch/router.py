@@ -173,25 +173,65 @@ def block_ip(ip, user: str = "operator", duration_minutes: int = 0) -> dict:
             "timeout": timeout or ""}
 
 
+def _entry_ip(entry: dict) -> str:
+    return str(entry.get("address", "")).strip().split("/")[0]
+
+
+def _delete_entry(entry_id: str) -> bool:
+    """Delete one address-list entry by .id.
+
+    Primary form is the documented REST delete: DELETE /rest/<menu>/<id>
+    (no body, 204). Older/different RouterOS builds accept the command form
+    POST .../remove instead — with the REST body key '.id' (bulk form uses a
+    comma-separated string), and the console-style 'numbers' key last.
+    Returns True if any attempt was accepted (caller verifies by re-listing).
+    """
+    quoted = urllib.parse.quote(str(entry_id), safe="*")
+    attempts = [
+        ("DELETE", f"ip/firewall/address-list/{quoted}", None),
+        ("POST", "ip/firewall/address-list/remove", {".id": str(entry_id)}),
+        ("POST", "ip/firewall/address-list/remove", {"numbers": str(entry_id)}),
+    ]
+    for method, path, body in attempts:
+        try:
+            _rest(method, path, body)
+            return True
+        except RouterError:
+            continue
+    return False
+
+
 def unblock_ip(ip, user: str = "operator") -> dict:
-    """Remove ip from the blocked list (finds its .id, then DELETEs it)."""
+    """Remove every entry for ip from the blocked list, then VERIFY removal.
+
+    Success is only reported after re-listing the address-list confirms the
+    IP is gone, so the UI never claims a device is back online while the
+    router still drops it. Already-unblocked is an (idempotent) success.
+    """
     try:
         ip = _valid_ipv4(ip)
     except ValueError as e:
         _audit(user, "unblock", str(ip), "", f"invalid: {e}")
         return {"ok": False, "error": f"invalid IP address: {e}"}
     try:
-        entries = list_blocked()
-        match = next((e for e in entries if e["address"] == ip), None)
-        if match is None:
-            _audit(user, "unblock", ip, "", "not in blocked list")
-            return {"ok": False, "error": "IP is not in the blocked list"}
-        _rest("DELETE", "ip/firewall/address-list/remove", {"numbers": match["id"]})
+        matches = [e for e in list_blocked() if _entry_ip(e) == ip]
+        if not matches:
+            _audit(user, "unblock", ip, "", "already unblocked")
+            return {"ok": True, "ip": ip, "already": True}
+        for m in matches:
+            if m.get("id"):
+                _delete_entry(m["id"])
+        remaining = [e for e in list_blocked() if _entry_ip(e) == ip]
     except RouterError as e:
         _audit(user, "unblock", ip, "", f"error: {e}")
         return {"ok": False, "error": str(e)}
-    _audit(user, "unblock", ip, "", "ok")
-    return {"ok": True, "ip": ip}
+    if remaining:
+        detail = ",".join(e.get("id", "?") for e in remaining)
+        _audit(user, "unblock", ip, detail, "error: entry still present after delete")
+        return {"ok": False, "ip": ip,
+                "error": f"Entry {ip} masih ada di address-list router (id {detail}) setelah percobaan hapus — perangkat masih terblokir"}
+    _audit(user, "unblock", ip, f"removed={len(matches)}", "ok")
+    return {"ok": True, "ip": ip, "removed": len(matches)}
 
 
 # ---------------------------------------------------------------------------

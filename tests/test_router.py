@@ -10,7 +10,7 @@ class FakeRest:
 
     def __init__(self, rules_exist=True, entries=None, add_error=None,
                  interfaces=None, addresses=None, routes=None, ping_map=None,
-                 fail_paths=()):
+                 fail_paths=(), fail_delete=False):
         self.calls = []
         self.rules_exist = rules_exist
         self.entries = entries or []
@@ -20,6 +20,7 @@ class FakeRest:
         self.routes = routes or []
         self.ping_map = ping_map or {}
         self.fail_paths = set(fail_paths)
+        self.fail_delete = fail_delete
 
     def __call__(self, method, path, body=None, query=None):
         self.calls.append((method, path, body, query))
@@ -40,6 +41,15 @@ class FakeRest:
                 raise router.RouterError(self.add_error)
             return {}
         if path == "ip/firewall/address-list/remove":
+            wanted = str((body or {}).get(".id") or (body or {}).get("numbers") or "")
+            self.entries = [e for e in self.entries
+                            if e.get(".id") not in {x.strip() for x in wanted.split(",")}]
+            return {}
+        if path.startswith("ip/firewall/address-list/") and method == "DELETE":
+            if self.fail_delete:
+                raise router.RouterError("router HTTP 405: Method Not Allowed")
+            entry_id = path.rsplit("/", 1)[-1]
+            self.entries = [e for e in self.entries if e.get(".id") != entry_id]
             return {}
         if path == "interface":
             return self.interfaces
@@ -119,19 +129,33 @@ class TestRouterBlock(unittest.TestCase):
                 mock.patch.object(router, "_audit", lambda *a: audits.append(a)):
             result = router.unblock_ip("192.168.65.18", user="admin")
         self.assertTrue(result["ok"])
-        deletes = fake.find("DELETE", "address-list/remove")
+        self.assertEqual(result["removed"], 1)
+        deletes = fake.find("DELETE", "ip/firewall/address-list/*1F")
         self.assertEqual(len(deletes), 1)
-        self.assertEqual(deletes[0][2], {"numbers": "*1F"})
+        self.assertEqual([e[".id"] for e in fake.entries], ["*20"])  # verified gone
         self.assertEqual(audits[-1][1], "unblock")
 
-    def test_unblock_not_found(self):
+    def test_unblock_removes_duplicates_via_post_fallback(self):
+        fake = FakeRest(
+            entries=[{".id": "*1", "address": "192.168.65.18"},
+                     {".id": "*2", "address": "192.168.65.18"},
+                     {".id": "*3", "address": "192.168.65.19"}],
+            fail_delete=True)
+        with mock.patch.object(router, "_rest", fake), \
+                mock.patch.object(router, "_audit", lambda *a: None):
+            result = router.unblock_ip("192.168.65.18", user="admin")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["removed"], 2)
+        self.assertEqual([e[".id"] for e in fake.entries], ["*3"])
+
+    def test_unblock_not_found_is_already_unblocked(self):
         fake = FakeRest(entries=[])
         with mock.patch.object(router, "_rest", fake), \
                 mock.patch.object(router, "_audit", lambda *a: None):
             result = router.unblock_ip("192.168.65.18", user="admin")
-        self.assertFalse(result["ok"])
-        self.assertIn("not in the blocked list", result["error"])
-        self.assertEqual(fake.find("DELETE", "address-list/remove"), [])
+        self.assertTrue(result["ok"])  # idempotent: device already free
+        self.assertTrue(result["already"])
+        self.assertEqual(fake.find("DELETE", "ip/firewall/address-list/*"), [])
 
     def test_fmt_timeout(self):
         self.assertIsNone(router._fmt_timeout(0))
