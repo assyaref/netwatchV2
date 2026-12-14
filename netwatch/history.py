@@ -52,6 +52,12 @@ CREATE TABLE IF NOT EXISTS isp_events (
     kind TEXT NOT NULL, interface TEXT NOT NULL DEFAULT '', gateway TEXT NOT NULL DEFAULT '',
     cause TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '',
     latency_ms REAL, loss_pct REAL);
+CREATE TABLE IF NOT EXISTS speedtests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL,
+    interface TEXT NOT NULL DEFAULT '', gateway TEXT NOT NULL DEFAULT '',
+    download_bps REAL, upload_bps REAL, ping_ms REAL, jitter_ms REAL,
+    bytes_down INTEGER NOT NULL DEFAULT 0, bytes_up INTEGER NOT NULL DEFAULT 0,
+    duration_s REAL, error TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS idx_traffic_hour ON traffic_hourly(hour_ts);
 CREATE INDEX IF NOT EXISTS idx_domain_ip_hour ON domain_hourly(ip, hour_ts);
 """
@@ -182,7 +188,7 @@ class HistoryDB:
     def purge(self) -> None:
         """Erase traffic/domain/seen/alert/history info. The audit log is kept."""
         with self.lock:
-            for tbl in ("traffic_hourly", "domain_hourly", "seen_devices", "alerts", "device_info", "isp_events"):
+            for tbl in ("traffic_hourly", "domain_hourly", "seen_devices", "alerts", "device_info", "isp_events", "speedtests"):
                 self.conn.execute(f"DELETE FROM {tbl}")
             self.conn.commit()
 
@@ -238,6 +244,41 @@ class HistoryDB:
             else:
                 st.pop("_down_since", None)
         return {"days": days, "since": since, "failovers": failovers, "interfaces": per}
+
+    # ---- speed tests (per-ISP last results for the Ringkasan ISP panel) ----
+    def record_speedtest(self, row: dict) -> int:
+        with self.lock:
+            cur = self.conn.execute(
+                "INSERT INTO speedtests (ts, interface, gateway, download_bps, upload_bps, "
+                "ping_ms, jitter_ms, bytes_down, bytes_up, duration_s, error) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (row.get("ts") or row.get("finished_at") or time.time(),
+                 row.get("interface") or "", row.get("gateway") or "",
+                 row.get("download_bps"), row.get("upload_bps"),
+                 row.get("ping_ms"), row.get("jitter_ms"),
+                 int(row.get("bytes_down") or 0), int(row.get("bytes_up") or 0),
+                 row.get("duration_s"), row.get("error") or ""))
+            self.conn.commit()
+            return int(cur.lastrowid)
+
+    def latest_speedtests(self) -> dict:
+        """Newest completed test per interface: {interface: row}."""
+        with self.lock:
+            cur = self.conn.execute(
+                "SELECT * FROM speedtests ORDER BY id DESC")
+            out: dict[str, dict] = {}
+            for r in cur.fetchall():
+                row = dict(r)
+                key = row["interface"] or ""
+                if key not in out:
+                    out[key] = row
+            return out
+
+    def list_speedtests(self, limit: int = 20) -> list[dict]:
+        with self.lock:
+            cur = self.conn.execute(
+                "SELECT * FROM speedtests ORDER BY id DESC LIMIT ?", (int(limit),))
+            return [dict(r) for r in cur.fetchall()]
 
     # ---- device intelligence (passive fingerprint + router inventory) -----
     def upsert_device_info(self, rows) -> None:

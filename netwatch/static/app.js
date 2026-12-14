@@ -267,7 +267,8 @@ function showLogin(setup = false) {
 const ASSET_SORTS = ["ip-asc", "ip-desc", "bandwidth", "name", "last-seen"];
 const savedSort = (() => { try { return localStorage.getItem("netwatch-asset-sort"); } catch { return null; } })();
 const state = { target: null, devices: [], detail: null, lastEvent: 0, tab: "sites", timers: [], sort: ASSET_SORTS.includes(savedSort) ? savedSort : "ip-asc",
-  chartRange: "live", chartData: null, chartLabel: "-120s", historyFetchedAt: 0, historyIp: null, blocked: [], ispActive: [] };
+  chartRange: "live", chartData: null, chartLabel: "-120s", historyFetchedAt: 0, historyIp: null, blocked: [], ispActive: [],
+  ispList: [], speed: null, speedLatest: {}, speedPrevState: "" };
 
 function showApp() {
   $("#login").classList.add("hidden");
@@ -283,13 +284,22 @@ function startPolling() {
   const tick = () => { refreshStatus(); refreshDevices(); refreshDetail(); refreshFeed(); };
   tick();
   state.timers.push(setInterval(tick, 2000));
-  state.timers.push(setInterval(() => ($("#clock").textContent = new Date().toLocaleTimeString("en-GB")), 1000));
+  const clockEl = $("#clock");
+  const drawClock = () => { clockEl.textContent = new Date().toLocaleString("id-ID", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }); };
+  drawClock();
+  state.timers.push(setInterval(drawClock, 1000));
   refreshTopTalkers();
   state.timers.push(setInterval(refreshTopTalkers, 60000));
   pollAlertToasts();
   state.timers.push(setInterval(pollAlertToasts, 30000));
-  refreshIsp(); refreshIspLog();
+  refreshIsp(); refreshIspLog(); refreshSpeedtest();
   state.timers.push(setInterval(() => { refreshIsp(); refreshIspLog(); }, 60000));
+  let stTick = 0;
+  state.timers.push(setInterval(() => {
+    stTick++;
+    const running = state.speed && state.speed.state === "running";
+    if (running || stTick % 5 === 0) refreshSpeedtest();
+  }, 1000));
 }
 function stopPolling() { state.timers.forEach(clearInterval); state.timers = []; }
 
@@ -407,6 +417,7 @@ function ispCard(i, totalTraffic = 0) {
       ${isLan ? "" : `<div><dt>Latency</dt><dd><span class="${latencyClass(ping)}">${esc(lat)}</span>${loss}</dd></div>`}
     </dl>
     <div class="isp-util-row"><div class="isp-util"><span class="isp-util-fill" style="width:${share}%"></span></div><span class="isp-conn isp-conn-${health}"><span class="isp-conn-dot"></span>${connLabel}</span></div>
+    ${isLan ? "" : `<div class="isp-testline" data-st-line="${esc(i.name)}">${stLineHtml(i.name)}</div>`}
   </div>`;
 }
 async function refreshIsp(force = false) {
@@ -420,6 +431,7 @@ async function refreshIsp(force = false) {
       return;
     }
     state.ispActive = (r.isps || []).filter((i) => i.default_active).map((i) => i.name);
+    state.ispList = r.isps || [];
     renderIspIndicators(r.isps, true);
     const totalTraffic = (r.isps || []).reduce((s, i) => s + (i.rx_bytes || 0) + (i.tx_bytes || 0), 0);
     const cards = r.isps.length
@@ -428,6 +440,7 @@ async function refreshIsp(force = false) {
     const notes = (r.errors && r.errors.length)
       ? `<p class="muted" style="margin-top:8px">Catatan router: ${esc(r.errors.join(" · "))}</p>` : "";
     el.innerHTML = cards + notes;
+    renderSpeedtest();
   } catch (e) {
     state.ispActive = [];
     renderIspIndicators([], false);
@@ -464,6 +477,164 @@ async function refreshIspLog() {
     el.innerHTML = `<li class="muted">Log ISP tidak tersedia: ${esc(e.message)}</li>`;
   }
 }
+/* ---------------- speed test (per ISP) ---------------- */
+function fmtMs(v) {
+  if (v == null) return "—";
+  return v >= 100 ? String(Math.round(v)) : v >= 10 ? v.toFixed(1).replace(/\.0$/, "") : v.toFixed(2).replace(/\.?0+$/, "");
+}
+function fmtSpeedVal(bps) {
+  if (bps == null) return ["—", ""];
+  if (bps >= 1e6) return [(bps / 1e6).toFixed(1), "Mbps"];
+  if (bps >= 1e3) return [(bps / 1e3).toFixed(1).replace(/\.0$/, ""), "Kbps"];
+  return [String(Math.round(bps)), "bps"];
+}
+function fmtSpeedPair(dl, ul) {
+  if (dl == null && ul == null) return "—";
+  if (Math.max(dl || 0, ul || 0) >= 1e6)
+    return `${dl == null ? "—" : (dl / 1e6).toFixed(1)} / ${ul == null ? "—" : (ul / 1e6).toFixed(1)} Mbps`;
+  return `${fmtBps(dl)} / ${fmtBps(ul)}`;
+}
+function stLineHtml(name) {
+  const t = (state.speedLatest || {})[name];
+  const test = t
+    ? `<span class="st-line-ok">⚡ Speedtest terakhir: ↓${fmtBps(t.download_bps)} ↑${fmtBps(t.upload_bps)}${t.ping_ms != null ? ` · ${fmtMs(t.ping_ms)} ms` : ""}</span> <span class="muted">(${fmtDate(t.ts)})</span>`
+    : `<span class="muted">Belum ada speedtest</span>`;
+  const running = state.speed && state.speed.state === "running";
+  return `${test} <button type="button" class="ghost isp-test-btn" data-st-test="${esc(name)}" title="Ukur kecepatan ${esc(name)} sekarang" ${running ? "disabled" : ""}>⚡ Test ISP ini</button>`;
+}
+function updateCardSpeedLines() {
+  document.querySelectorAll("[data-st-line]").forEach((el) => { el.innerHTML = stLineHtml(el.dataset.stLine); });
+}
+function speedWans() {
+  const fromIsp = (state.ispList || []).filter((i) => i.kind !== "lan");
+  if (fromIsp.length) return fromIsp;
+  return ((state.speed && state.speed.isps) || []).map((i) => ({ ...i, kind: "wan", addresses: [], rx_bps: null, tx_bps: null }));
+}
+const ST_PHASE_LABEL = { settle: "Menunggu jalur stabil…", ping: "Mengukur ping…", download: "Menguji download…", upload: "Menguji upload…", done: "Selesai" };
+function renderSpeedtest() {
+  const el = $("#speedtest-panel"); if (!el) return;
+  const S = state.speed || {};
+  const L = state.speedLatest || {};
+  const running = S.state === "running";
+  const wans = speedWans();
+  const active = wans.find((i) => i.default_active) || wans.find((i) => i.name === S.active_interface) || null;
+  const activeName = (running && S.interface) || (active && active.name) || S.active_interface || "";
+  let disp = null;
+  if (!running) disp = (activeName && L[activeName]) || S.result || Object.values(L).sort((a, b) => b.ts - a.ts)[0] || null;
+  const dl = running ? S.download_bps : (disp && disp.download_bps);
+  const ul = running ? S.upload_bps : (disp && disp.upload_bps);
+  const ping = running ? S.ping_ms : (disp && disp.ping_ms);
+  const jitter = running ? S.jitter_ms : (disp && disp.jitter_ms);
+  const cap = Math.max(100e6, dl || 0, ul || 0);
+  const barPct = (v) => (v == null ? 0 : Math.min(100, (v / cap) * 100));
+  const [dlVal, dlUnit] = fmtSpeedVal(dl);
+  const [ulVal, ulUnit] = fmtSpeedVal(ul);
+  const phaseLabel = running ? (ST_PHASE_LABEL[S.phase] || "Menguji…") : "";
+  const dotColors = ["#38BDF8", "#C084FC", "#00D68F", "#F0B323"];
+  const rows = wans.map((i, idx) => {
+    const h = ispHealth(i);
+    const badge = { active: "Aktif", degraded: "Terdegradasi", standby: "Standby", down: "Down" }[h] || h;
+    const addr = ((i.addresses || [])[0] || i.gateway || "").split("/")[0];
+    const suffix = (i.name.match(/-(.+)$/) || [])[1] || i.name;
+    const t = L[i.name];
+    const speedTxt = t ? fmtSpeedPair(t.download_bps, t.upload_bps) : fmtSpeedPair(i.rx_bps, i.tx_bps);
+    const speedTitle = t ? `Hasil speedtest ${fmtDate(t.ts)}` : "Live saat ini — belum ada speedtest";
+    return `<div class="st-row">
+      <span class="st-row-dot" style="background:${dotColors[idx % dotColors.length]}"></span>
+      <span class="st-row-name" title="${esc(i.name)}">ISP ${idx + 1} - ${esc(addr || i.name)} (${esc(suffix)})</span>
+      <span class="isp-badge st-row-badge isp-${h}">${badge}</span>
+      <span class="st-row-speed${t ? "" : " muted"}" title="${esc(speedTitle)}">${esc(speedTxt)}</span>
+      <button type="button" class="ghost st-mini-btn" data-st-test="${esc(i.name)}" title="Ukur kecepatan ${esc(i.name)}" ${running ? "disabled" : ""}>⚡ Test</button>
+    </div>`;
+  }).join("");
+  const activeHealth = active ? ispHealth(active) : null;
+  const connLine = !wans.length
+    ? `<span class="muted">Router belum dikonfigurasi — speedtest tetap bisa dijalankan dari host ini.</span>`
+    : activeHealth === "active" ? `<span class="st-ok">✓ Koneksi Internet: Normal</span>`
+    : activeHealth === "degraded" ? `<span class="st-warn">⚠ Koneksi Internet: Terdegradasi</span>`
+    : activeHealth === "down" ? `<span class="st-bad">✕ Koneksi Internet: DOWN</span>`
+    : `<span class="muted">Koneksi Internet: —</span>`;
+  const errLine = S.state === "error" && S.error ? `<p class="st-error">${esc(S.error)}</p>`
+    : S.state === "cancelled" ? `<p class="muted st-note">Tes dibatalkan.</p>` : "";
+  el.innerHTML = `
+  <div class="st-main">
+    <div class="st-left">
+      <span class="st-icon"><svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 21a9 9 0 1 1 9-9"/><path d="M12 12l4.5-4.5"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/></svg></span>
+      <div class="st-left-txt">
+        <div class="st-title">Speed Test</div>
+        <div class="muted">Kecepatan Internet Saat Ini</div>
+        ${activeName ? `<div class="st-active">ISP Aktif: <b>${esc(activeName)}</b>${active && active.gateway ? ` <span class="muted">(${esc(active.gateway)})</span>` : ""}</div>` : ""}
+      </div>
+      ${running
+        ? `<div class="st-btns"><button type="button" id="st-cancel" class="ghost st-cancel-btn">✕ Batal</button></div>`
+        : `<button type="button" id="st-run" class="st-run-btn">▶ Mulai Test</button>`}
+    </div>
+    <div class="st-results">
+      <div class="st-metric">
+        <span class="st-metric-label"><i class="st-arrow down">↓</i>Download</span>
+        <div class="st-value">${dlVal} <small>${dlUnit}</small></div>
+        <div class="st-bar"><i class="bar-down" style="width:${barPct(dl)}%"></i></div>
+      </div>
+      <div class="st-metric">
+        <span class="st-metric-label"><i class="st-arrow up">↑</i>Upload</span>
+        <div class="st-value">${ulVal} <small>${ulUnit}</small></div>
+        <div class="st-bar"><i class="bar-up" style="width:${barPct(ul)}%"></i></div>
+      </div>
+      <div class="st-pingjitter">
+        <div><span class="muted">◷ Ping</span><b>${ping != null ? `${fmtMs(ping)} ms` : "—"}</b></div>
+        <div><span class="muted">〰 Jitter</span><b>${jitter != null ? `${fmtMs(jitter)} ms` : "—"}</b></div>
+      </div>
+      <div class="st-last muted">${running ? esc(phaseLabel) + (S.elapsed_s != null ? ` · ${S.elapsed_s}s` : "")
+        : disp ? `Terakhir: ${fmtDate(disp.ts)}${disp.interface ? ` · ${esc(disp.interface)}` : ""}` : "Belum pernah dites"}</div>
+      ${errLine}
+    </div>
+  </div>
+  <aside class="st-summary">
+    <div class="st-summary-title">▮▮ Ringkasan ISP</div>
+    ${rows || '<p class="muted">Tidak ada ISP terdeteksi.</p>'}
+    <div class="st-conn">${connLine}</div>
+    <p class="muted st-summary-note">Speedtest mengukur ISP aktif dari host ini; ISP standby terukur otomatis saat failover.</p>
+  </aside>`;
+}
+async function refreshSpeedtest() {
+  const S = await api("/api/speedtest").catch(() => null); if (!S) return;
+  const prev = state.speedPrevState;
+  state.speed = S; state.speedLatest = S.latest || {};
+  state.speedPrevState = S.state || "";
+  if (prev === "running" && S.state === "done" && S.result) {
+    toastSuccess(`↓ ${fmtBps(S.result.download_bps)} · ↑ ${fmtBps(S.result.upload_bps)}${S.result.ping_ms != null ? ` · ping ${fmtMs(S.result.ping_ms)} ms` : ""}`,
+      `Speedtest ${S.result.interface || ""} selesai`);
+  } else if (prev === "running" && S.state === "error" && S.error) {
+    toastError(S.error);
+  }
+  renderSpeedtest();
+  updateCardSpeedLines();
+}
+async function startSpeedtest(iface) {
+  try {
+    await api("/api/speedtest", { method: "POST", body: JSON.stringify(iface ? { interface: iface } : {}) });
+    refreshSpeedtest();
+  } catch (e) {
+    if (e.status === 409) toast(e.message, "info", { title: "Speedtest" });
+    else toastError(e.message);
+  }
+}
+$("#speedtest-panel").addEventListener("click", async (e) => {
+  if (e.target.closest("#st-run")) {
+    const active = (state.ispList || []).find((i) => i.default_active);
+    startSpeedtest(active ? active.name : "");
+  } else if (e.target.closest("#st-cancel")) {
+    await api("/api/speedtest", { method: "POST", body: JSON.stringify({ cancel: true }) }).catch(() => {});
+    refreshSpeedtest();
+  } else {
+    const b = e.target.closest("[data-st-test]");
+    if (b) startSpeedtest(b.dataset.stTest);
+  }
+});
+$("#isp-body").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-st-test]");
+  if (b) startSpeedtest(b.dataset.stTest);
+});
 $("#isp-refresh").addEventListener("click", () => { refreshIsp(true); refreshIspLog(); });
 
 /* ---------------- device list ---------------- */

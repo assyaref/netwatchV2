@@ -23,7 +23,7 @@ from ._version import __version__
 from .engine import Engine
 from .history import HistoryDB
 from .store import Store
-from . import alerts, labels, router
+from . import alerts, labels, router, speedtest
 
 STATIC = Path(__file__).parent / "static"
 SESSION_TTL = 8 * 3600
@@ -181,6 +181,27 @@ def make_handler(store: Store, auth: Auth, engine: Engine, config: Config):
             return {"mode": config["mode"], "iface": config["iface"], "subnets": config["subnets"],
                     "user": config["user"], "active": engine.active, "error": engine.error}
 
+        def _isp_wans(self):
+            """(wan_isps, active_wan_or_None) from the cached router ISP status."""
+            try:
+                st = router.isp_status()
+            except Exception:
+                return [], None
+            isps = st.get("isps", []) if st.get("ok") else []
+            wans = [i for i in isps if i.get("kind") == "wan"]
+            active = next((i for i in wans if i.get("default_active")), None)
+            return wans, active
+
+        def _speedtest_view(self) -> dict:
+            wans, active = self._isp_wans()
+            return {**speedtest.get_manager().snapshot(),
+                    "latest": hist_db.latest_speedtests(),
+                    "active_interface": active["name"] if active else "",
+                    "isps": [{"name": i["name"], "gateway": i.get("gateway", ""),
+                              "kind": i.get("kind", "wan"), "health": i.get("health", ""),
+                              "default_active": bool(i.get("default_active"))}
+                             for i in wans]}
+
         # ---- routes -----------------------------------------------------
         def do_GET(self):
             url = urlparse(self.path)
@@ -237,6 +258,8 @@ def make_handler(store: Store, auth: Auth, engine: Engine, config: Config):
                 return self._json(200, alerts.config_view())
             if url.path == "/api/isp":
                 return self._json(200, router.isp_status(force=q.get("force") in ("1", "true", "yes")))
+            if url.path == "/api/speedtest":
+                return self._json(200, self._speedtest_view())
             if url.path == "/api/isp/events":
                 days = _int_arg(q, "days", 7, 1, 30)
                 return self._json(200, {"events": hist_db.list_isp_events(_int_arg(q, "limit", 100, 1, 500), days),
@@ -331,6 +354,28 @@ def make_handler(store: Store, auth: Auth, engine: Engine, config: Config):
                 if err:
                     return self._json(400, {"error": err})
                 return self._json(200, alerts.send_test(channel, updates))
+
+            if url.path == "/api/speedtest":
+                mgr = speedtest.get_manager()
+                if b.get("cancel"):
+                    return self._json(200, {"ok": True, "cancelled": mgr.cancel()})
+                iface_req = str(b.get("interface") or "").strip()
+                wans, active = self._isp_wans()
+                names = [i["name"] for i in wans]
+                if iface_req and names and iface_req not in names:
+                    return self._json(400, {"error": f"Interface {iface_req} tidak ditemukan di router"})
+                if iface_req and active and iface_req != active["name"]:
+                    return self._json(400, {"error":
+                        f"Tes kecepatan hanya bisa dijalankan untuk ISP aktif ({active['name']}) "
+                        f"dari host NETWATCH ini — {iface_req} adalah jalur standby. "
+                        f"Kecepatan {iface_req} terukur otomatis saat menjadi jalur aktif (failover), "
+                        f"atau dari tombol Test setelah failover."})
+                try:
+                    snap = mgr.start(interface=iface_req or (active["name"] if active else ""),
+                                     gateway=(active.get("gateway", "") if active else ""))
+                except speedtest.SpeedTestBusy as e:
+                    return self._json(409, {"error": str(e)})
+                return self._json(200, {"ok": True, **snap})
 
             if url.path == "/api/purge":
                 store.reset(clear=True)

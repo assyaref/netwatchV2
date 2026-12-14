@@ -477,6 +477,9 @@ class AlertsMonitor:
         self._domain_alerted: set[tuple] = set()
         self._isp_active: tuple | None = None
         self._isp_tracker = IspEventTracker()
+        # Optional callback invoked with the event dict on failover (wired by
+        # the engine to auto-run a speed test on the newly active ISP).
+        self.on_failover = None
         self._isp_was_ok = False
         self._router_down_logged = False
         self._last_inventory_poll = 0.0
@@ -536,6 +539,11 @@ class AlertsMonitor:
                               ev.get("title", "[NETWATCH] Event ISP"),
                               ev.get("summary", ""), ev.get("detail", ""),
                               fields=ev.get("fields"), summary=ev.get("summary"))
+                if ev.get("kind") == "isp_failover" and self.on_failover is not None:
+                    try:
+                        self.on_failover(ev)
+                    except Exception:
+                        pass  # auto speedtest must never break monitoring
             self._isp_active = tuple(sorted(i["name"] for i in isp.get("isps", []) if i.get("default_active")))
         elif self._isp_was_ok and not self._router_down_logged:
             self._router_down_logged = True

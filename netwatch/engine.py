@@ -61,6 +61,20 @@ class Engine:
                     self.recorder = HistoryRecorder(self.store, self.history_db)
                     self.recorder.start()
                     self.monitor = AlertsMonitor(self.store, self.history_db)
+                    try:
+                        # Measure the newly active ISP right after a failover:
+                        # this is how the standby ISP gets a real speed result.
+                        from .speedtest import get_manager
+                        _mgr = get_manager()
+
+                        def _on_failover(ev, _m=_mgr):
+                            name = (ev.get("interface") or "").split(" + ")[0].strip()
+                            _m.start(interface=name, gateway=ev.get("gateway") or "",
+                                     auto=True, settle_seconds=5)
+
+                        self.monitor.on_failover = _on_failover
+                    except Exception:
+                        pass
                     self.monitor.start()
             except Exception as e:  # PermissionError, Npcap missing, bad iface, ...
                 self.error = _friendly(e)
