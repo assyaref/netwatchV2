@@ -41,14 +41,27 @@ jobs:
           --collect-submodules scapy
           netwatch_app.py
 
-      - name: Smoke test
+      - name: Smoke test - imports
         shell: pwsh
         run: |
+          # Runners have no Npcap: scapy import prints a WARNING to stderr.
+          # Never let native-command stderr/exit handling abort the step
+          # implicitly — check the exit code explicitly instead.
+          $PSNativeCommandUseErrorActionPreference = $false
+          "importing netwatch modules..."
           python -c "import netwatch.server, netwatch.capture, netwatch.window, webview, scapy.all"
+          if ($LASTEXITCODE -ne 0) { throw "smoke import failed with exit code $LASTEXITCODE" }
+          "imports OK"
+
+      - name: Smoke test - exe and installer syntax
+        shell: pwsh
+        run: |
           if (-not (Test-Path dist\NETWATCH.exe)) { throw "NETWATCH.exe missing" }
           "{0:N1} MB" -f ((Get-Item dist\NETWATCH.exe).Length / 1MB)
+          $errs = $null
           $null = [System.Management.Automation.Language.Parser]::ParseFile("$PWD\install.ps1", [ref]$null, [ref]$errs)
           if ($errs) { $errs; throw "install.ps1 has syntax errors" }
+          "exe + install.ps1 OK"
 
       - uses: actions/upload-artifact@v4
         with:
