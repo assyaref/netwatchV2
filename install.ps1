@@ -1,7 +1,7 @@
 # NETWATCH installer / updater for Windows.
 #
 # First install (PowerShell):
-#   irm https://raw.githubusercontent.com/assyaref/NETWATCH/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/assyaref/netwatchV2/main/install.ps1 | iex
 # Afterwards, from any CMD/PowerShell:
 #   netwatch-update
 #
@@ -12,7 +12,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$Repo       = 'assyaref/NETWATCH'
+$Repo       = 'assyaref/netwatchV2'
 $ScriptUrl  = "https://raw.githubusercontent.com/$Repo/main/install.ps1"
 $InstallDir = Join-Path $env:ProgramFiles 'NETWATCH'
 $ExePath    = Join-Path $InstallDir 'NETWATCH.exe'

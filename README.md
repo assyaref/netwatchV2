@@ -66,7 +66,7 @@ tidak perlu install Python. Otomatis meminta izin Administrator saat dibuka.
 1. Install [Npcap](https://npcap.com) (centang *WinPcap API-compatible mode*).
 2. Install NETWATCH — buka PowerShell, jalankan sekali:
    ```powershell
-   irm https://raw.githubusercontent.com/assyaref/NETWATCH/main/install.ps1 | iex
+   irm https://raw.githubusercontent.com/assyaref/netwatchV2/main/install.ps1 | iex
    ```
    NETWATCH.exe dipasang di `C:\Program Files\NETWATCH`, plus shortcut Desktop & Start Menu.
 3. Buka terminal baru, lalu:
